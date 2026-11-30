@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <!-- schermo -->
+    <path android:fillColor="#FF1E2630" android:pathData="M28,34h52a6,6 0,0 1,6 6v28a6,6 0,0 1,-6 6h-52a6,6 0,0 1,-6 -6v-28a6,6 0,0 1,6 -6z" />
+    <!-- occhi -->
+    <path android:fillColor="#FF22D3EE" android:pathData="M42,53m-7,0a7,8 0,1 1,14 0a7,8 0,1 1,-14 0" />
+    <path android:fillColor="#FF22D3EE" android:pathData="M66,53m-7,0a7,8 0,1 1,14 0a7,8 0,1 1,-14 0" />
+    <path android:fillColor="#FFFFFFFF" android:pathData="M44.5,50m-2.2,0a2.2,2.2 0,1 1,4.4 0a2.2,2.2 0,1 1,-4.4 0" />
+    <path android:fillColor="#FFFFFFFF" android:pathData="M68.5,50m-2.2,0a2.2,2.2 0,1 1,4.4 0a2.2,2.2 0,1 1,-4.4 0" />
+    <!-- sopracciglia -->
+    <path android:strokeColor="#FF22D3EE" android:strokeWidth="2.6" android:strokeLineCap="round" android:pathData="M36,41.5L47,40" />
+    <path android:strokeColor="#FF22D3EE" android:strokeWidth="2.6" android:strokeLineCap="round" android:pathData="M61,40L72,41.5" />
+    <!-- sorriso -->
+    <path android:strokeColor="#FFFFFFFF" android:strokeWidth="2.6" android:strokeLineCap="round" android:pathData="M49,65q5,4 10,0" />
+</vector>

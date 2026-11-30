@@ -42,6 +42,8 @@ Versioni provate: core esp32 **3.3.7** (con la 4.0.0 non compila: manca `mbedtls
 
 Dal firmware 1.5.0 il Nesso ha un servizio Bluetooth di controllo (UUID `6f6a2000-…`, descritto in `NessoN1_Suite.ino` sopra `appCtlInit()`) usato dall'app Android "Nesso N1": rete Wi-Fi (scansione, prova, ora da internet), ora del telefono, pagine, timeout dello schermo, TV via IR, "trova il Nesso", meteo e posizione dal telefono (Open-Meteo, senza chiave), chiave OpenWeatherMap e pagina COMPANION viva anche senza PC. Il Nesso accetta fino a 3 collegamenti Bluetooth insieme, quindi il telefono lo vede anche col PC collegato come mouse.
 
+Il sorgente dell'app è nella cartella [`android/`](android/) (Kotlin + Compose): `cd android` e `gradlew assembleDebug`, l'APK esce in `android/app/build/outputs/apk/debug/`.
+
 ## Uso
 
 Compare un'icona vicino all'orologio (se non la vedi, guarda nella freccia `^` delle icone nascoste). Col tasto destro trovi:
