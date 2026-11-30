@@ -25,6 +25,7 @@ object Proto {
         "Crono", "Gioco", "Mouse", "GPS", "Meteo", "Setup",
     )
     const val PAGE_COMPANION = 0
+    const val PAGE_GPS = 10
     const val PAGE_WEATHER = 11
 
     /** Timeout dello schermo (SCR_TLABEL del firmware). */
@@ -69,3 +70,95 @@ data class NessoStatus(
 )
 
 data class WifiNet(val ssid: String, val rssi: Int, val secure: Boolean)
+
+/** Riga "gps" del firmware (appGpsPush). */
+data class GpsInfo(
+    val module: Boolean, val fix: Int,
+    val lat: Double, val lon: Double, val alt: Double, val kmh: Double, val course: Double,
+    val used: Int, val visible: Int, val hdop: Double,
+    val tripKm: Double, val tripMax: Double, val movingSec: Long,
+    val wptOk: Boolean, val wLat: Double, val wLon: Double, val ageSec: Long,
+) {
+    val hasFix get() = fix >= 2 && (lat != 0.0 || lon != 0.0) && ageSec in 0..10
+
+    companion object {
+        fun parse(f: List<String>): GpsInfo? = runCatching {
+            GpsInfo(
+                f[1] == "1", f[2].toInt(), f[3].toDouble(), f[4].toDouble(), f[5].toDouble(), f[6].toDouble(),
+                f[7].toDouble(), f[8].toInt(), f[9].toInt(), f[10].toDouble(), f[11].toDouble(), f[12].toDouble(),
+                f[13].toLong(), f[14] == "1", f[15].toDouble(), f[16].toDouble(), f[17].toLong(),
+            )
+        }.getOrNull()
+    }
+}
+
+// ---------------- LoRa / Meshtastic (righe lstat/lch/lnode/lmsg del firmware) ----------------
+
+object Mesh {
+    /** Preset nello stesso ordine di PRESETS[] del firmware. */
+    val PRESETS = listOf("MediumFast", "LongFast", "MediumSlow", "ShortFast", "ShortSlow", "LongMod", "LongSlow")
+}
+
+data class LoraStat(
+    val preset: String, val presetIdx: Int, val freq: Double, val myId: Long, val myLong: String, val myShort: String,
+    val pkts: Long, val msgs: Long, val other: Long, val crc: Long, val duty: Double, val sendCh: Int, val ok: Boolean,
+) {
+    val myIdHex get() = "!%08x".format(myId)
+
+    companion object {
+        fun parse(f: List<String>) = runCatching {
+            LoraStat(f[1], f[2].toInt(), f[3].toDouble(), f[4].toLong(), f[5], f[6], f[7].toLong(), f[8].toLong(),
+                f[9].toLong(), f[10].toLong(), f[11].toDouble(), f[12].toInt(), f[13] == "1")
+        }.getOrNull()
+    }
+}
+
+data class LoraChan(val idx: Int, val name: String, val hash: String)
+
+data class LoraNode(
+    val id: Long, val short: String, val long: String, val rssi: Int, val snr: Int, val hops: Int,
+    val heardAt: Long,   // System.currentTimeMillis() stimato
+    val bat: Int, val volt: Double, val pos: Boolean, val lat: Double, val lon: Double,
+) {
+    val idHex get() = "!%08x".format(id)
+
+    companion object {
+        fun parse(f: List<String>) = runCatching {
+            LoraNode(
+                f[1].toLong(), f[2], f[3], f[4].toInt(), f[5].toInt(), f[6].toInt(),
+                System.currentTimeMillis() - f[7].toLong() * 1000, f[8].toInt(), f[9].toDouble(),
+                f[10] == "1", f[11].toLong() * 1e-7, f[12].toLong() * 1e-7,
+            )
+        }.getOrNull()
+    }
+}
+
+data class LoraMsg(
+    val pid: Long, val from: Long, val name: String, val at: Long, val ch: Int, val rssi: Int,
+    val mine: Boolean, val relayed: Boolean, val text: String,
+) {
+    companion object {
+        fun parse(f: List<String>) = runCatching {
+            LoraMsg(f[1].toLong(), f[2].toLong(), f[3], f[4].toLong(), f[5].toInt(), f[6].toInt(),
+                f[7] == "1", f[8] == "1", f.subList(9, f.size).joinToString(" "))
+        }.getOrNull()
+    }
+}
+
+/** Distanza in metri e direzione in gradi tra due punti (formule sferiche, come TinyGPS++). */
+object Geo {
+    private const val R = 6372795.0
+    fun distance(la1: Double, lo1: Double, la2: Double, lo2: Double): Double {
+        val p1 = Math.toRadians(la1); val p2 = Math.toRadians(la2)
+        val dp = p2 - p1; val dl = Math.toRadians(lo2 - lo1)
+        val a = Math.sin(dp / 2).let { it * it } + Math.cos(p1) * Math.cos(p2) * Math.sin(dl / 2).let { it * it }
+        return 2 * R * Math.asin(Math.min(1.0, Math.sqrt(a)))
+    }
+    fun bearing(la1: Double, lo1: Double, la2: Double, lo2: Double): Double {
+        val p1 = Math.toRadians(la1); val p2 = Math.toRadians(la2); val dl = Math.toRadians(lo2 - lo1)
+        val y = Math.sin(dl) * Math.cos(p2)
+        val x = Math.cos(p1) * Math.sin(p2) - Math.sin(p1) * Math.cos(p2) * Math.cos(dl)
+        return (Math.toDegrees(Math.atan2(y, x)) + 360) % 360
+    }
+    fun cardinal(deg: Double) = listOf("N", "NE", "E", "SE", "S", "SO", "O", "NO")[(((deg + 22.5) % 360) / 45).toInt()]
+}

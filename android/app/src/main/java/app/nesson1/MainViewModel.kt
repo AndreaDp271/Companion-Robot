@@ -43,12 +43,31 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val companion = _companion.asStateFlow()
     private var companionJob: Job? = null
 
+    // GPS del Nesso (scheda GPS)
+    private val _gps = MutableStateFlow<GpsInfo?>(null)
+    val gps = _gps.asStateFlow()
+    private var gpsJob: Job? = null
+
+    // LoRa / Meshtastic (scheda LoRa)
+    private val _loraStat = MutableStateFlow<LoraStat?>(null)
+    val loraStat = _loraStat.asStateFlow()
+    private val _loraChans = MutableStateFlow<List<LoraChan>>(emptyList())
+    val loraChans = _loraChans.asStateFlow()
+    private val _loraNodes = MutableStateFlow<Map<Long, LoraNode>>(emptyMap())
+    val loraNodes = _loraNodes.asStateFlow()
+    private val _loraMsgs = MutableStateFlow<List<LoraMsg>>(emptyList())
+    val loraMsgs = _loraMsgs.asStateFlow()
+    private var loraJob: Job? = null
+    /** Posizione del telefono (per la distanza dai nodi), presa quando si apre la scheda LoRa. */
+    private val _phoneLoc = MutableStateFlow<Pair<Double, Double>?>(null)
+    val phoneLoc = _phoneLoc.asStateFlow()
+
     init {
         viewModelScope.launch { ble.events.collect(::onEvent) }
         viewModelScope.launch {
             ble.conn.collect { c ->
                 if (c == NessoBle.Conn.READY) onReady()
-                else { companionJob?.cancel(); _scanning.value = false; _busy.value = null }
+                else { companionJob?.cancel(); gpsJob?.cancel(); loraJob?.cancel(); _scanning.value = false; _busy.value = null }
             }
         }
     }
@@ -83,6 +102,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     "Connesso! IP ${f.getOrNull(2)} · segnale ${f.getOrNull(3)} dBm"
                 else "Non si connette: ${f.getOrNull(2) ?: "errore"}"
             }
+            "gps" -> GpsInfo.parse(f)?.let { _gps.value = it }
+            "lstat" -> LoraStat.parse(f)?.let { _loraStat.value = it; _loraChans.value = emptyList() }   // seguono le righe lch
+            "lch" -> if (f.size >= 4) {
+                val c = LoraChan(f[1].toIntOrNull() ?: 0, f[2], f[3])
+                _loraChans.value = (_loraChans.value.filterNot { it.idx == c.idx } + c).sortedBy { it.idx }
+            }
+            "lnode" -> LoraNode.parse(f)?.let { _loraNodes.value = _loraNodes.value + (it.id to it) }
+            "lmsg" -> LoraMsg.parse(f)?.let { m ->
+                val key = m.pid to m.from
+                _loraMsgs.value = (_loraMsgs.value.filterNot { (it.pid to it.from) == key } + m).sortedBy { it.at }.takeLast(100)
+            }
+            "gpstime" -> say(if (f.getOrNull(1) == "ok") "Ora presa dal GPS" else "GPS: ${f.getOrNull(2)}")
             "ntp" -> { _busy.value = null; say(if (f.getOrNull(1) == "ok") "Ora aggiornata da internet" else "NTP: ${f.getOrNull(2)}") }
             "wx" -> { _busy.value = null; say(if (f.getOrNull(1) == "ok") "Meteo aggiornato dal Nesso" else "Meteo: ${f.getOrNull(2)}") }
             "ok" -> when (f.getOrNull(1)) {
@@ -91,6 +122,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 "owm" -> say("Chiave OpenWeatherMap salvata")
                 "find" -> say("Il Nesso ha suonato")
                 "rot" -> say("Rotazione salvata")
+                "wpt" -> say("Punto di ritorno salvato sul Nesso")
+                "wptclear" -> say("Punto di ritorno cancellato")
+                "trip0" -> say("Viaggio azzerato")
+                "lchan" -> say("Canale salvato sul Nesso")
+                "lname" -> say("Nome mandato alla mesh")
+                "lscan" -> say("Ricerca del preset avviata (circa 3 minuti)")
             }
             "err" -> { _busy.value = null; say(f.getOrNull(2) ?: "Errore (${f.getOrNull(1)})") }
         }
@@ -159,6 +196,54 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         ble.send("wxfc", w.forecast.size.toString(), *fc.toTypedArray())
         ble.send("comp", "W ${w.companionKind} ${Math.round(w.temp)}")
     }
+
+    // ---------------- GPS ----------------
+
+    /** Finche' la scheda GPS e' aperta chiede al Nesso la posizione (lui la manda ogni secondo per 15 s). */
+    fun gpsWatch(on: Boolean) {
+        gpsJob?.cancel()
+        if (!on) return
+        gpsJob = viewModelScope.launch {
+            while (isActive) { ble.send("gps"); delay(10_000) }
+        }
+    }
+    fun gpsRefresh() = ble.send("gps")
+    fun waypointHere() = ble.send("wpthere")
+    fun waypointClear() = ble.send("wptclear")
+    fun tripReset() = ble.send("trip0")
+    fun gpsTime() = ble.send("gpstime")
+
+    /** Punto di ritorno = dove si trova il telefono adesso. */
+    fun waypointFromPhone() {
+        viewModelScope.launch {
+            val loc = Weather.location(getApplication())
+            if (loc == null) { say("Posizione del telefono non disponibile"); return@launch }
+            ble.send("wpt", String.format(Locale.US, "%.6f", loc.latitude), String.format(Locale.US, "%.6f", loc.longitude))
+        }
+    }
+
+    // ---------------- LoRa / Meshtastic ----------------
+
+    /** Finche' la scheda LoRa e' aperta: il Nesso tiene acceso l'ascolto e manda nodi e messaggi. */
+    fun loraWatch(on: Boolean) {
+        loraJob?.cancel()
+        if (!on) return
+        loraJob = viewModelScope.launch {
+            ble.send("lora", "all")
+            runCatching { Weather.location(getApplication()) }.getOrNull()?.let { _phoneLoc.value = it.latitude to it.longitude }
+            while (isActive) { delay(10_000); ble.send("lora") }
+        }
+    }
+    fun loraSend(ch: Int, text: String) {
+        val t = Proto.clean(text).trim().take(200)
+        if (t.isNotEmpty()) ble.send("lsend", ch.toString(), t)
+    }
+    fun loraPreset(idx: Int) = ble.send("lpreset", idx.toString())
+    fun loraSendChannel(idx: Int) = ble.send("lsendch", idx.toString())
+    fun loraAddChannel(slot: Int, name: String, psk: String) = ble.send("lchan", slot.toString(), Proto.clean(name).trim(), psk.trim())
+    fun loraDelChannel(slot: Int) = ble.send("lchandel", slot.toString())
+    fun loraName(long: String, short: String) = ble.send("lname", Proto.clean(long).trim(), Proto.clean(short).trim())
+    fun loraScan() = ble.send("lscan")
 
     // ---------------- companion ----------------
 

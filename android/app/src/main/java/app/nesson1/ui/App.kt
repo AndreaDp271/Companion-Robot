@@ -30,6 +30,8 @@ import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.BluetoothSearching
 import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.Face
+import androidx.compose.material.icons.rounded.CellTower
+import androidx.compose.material.icons.rounded.GpsFixed
 import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Memory
@@ -106,6 +108,8 @@ import kotlin.math.roundToInt
 private enum class Tab(val label: String, val icon: ImageVector) {
     DEVICE("Nesso", Icons.Rounded.Memory),
     WIFI("Wi-Fi", Icons.Rounded.Wifi),
+    GPS("GPS", Icons.Rounded.GpsFixed),
+    LORA("LoRa", Icons.Rounded.CellTower),
     WEATHER("Meteo", Icons.Rounded.WbSunny),
     COMPANION("Companion", Icons.Rounded.Face),
 }
@@ -153,7 +157,7 @@ fun App(vm: MainViewModel, withBle: (() -> Unit) -> Unit, withLocation: (() -> U
                 Tab.entries.forEach { t ->
                     NavigationBarItem(
                         selected = tab == t, onClick = { tab = t },
-                        icon = { Icon(t.icon, null) }, label = { Text(t.label) },
+                        icon = { Icon(t.icon, null) }, label = { Text(t.label, maxLines = 1, softWrap = false, style = MaterialTheme.typography.labelSmall) },
                         enabled = hasControl || t == Tab.WIFI,
                     )
                 }
@@ -168,6 +172,8 @@ fun App(vm: MainViewModel, withBle: (() -> Unit) -> Unit, withLocation: (() -> U
             when (shown) {
                 Tab.DEVICE -> DeviceTab(vm, status)
                 Tab.WIFI -> WifiTab(vm, status, hasControl)
+                Tab.GPS -> GpsTab(vm, withLocation)
+                Tab.LORA -> LoraTab(vm)
                 Tab.WEATHER -> WeatherTab(vm, status, withLocation)
                 Tab.COMPANION -> CompanionTab(vm, status, withLocation)
             }
@@ -258,7 +264,7 @@ fun NessoFace(modifier: Modifier, happy: Boolean = false) {
 // ============================ pezzi comuni ============================
 
 @Composable
-private fun Section(title: String, subtitle: String? = null, content: @Composable ColumnScope.() -> Unit) {
+internal fun Section(title: String, subtitle: String? = null, content: @Composable ColumnScope.() -> Unit) {
     Surface(color = Panel, shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
@@ -269,7 +275,7 @@ private fun Section(title: String, subtitle: String? = null, content: @Composabl
 }
 
 @Composable
-private fun InfoRow(label: String, value: String, valueColor: Color = MaterialTheme.colorScheme.onSurface) {
+internal fun InfoRow(label: String, value: String, valueColor: Color = MaterialTheme.colorScheme.onSurface) {
     Row(Modifier.fillMaxWidth()) {
         Text(label, color = Muted, modifier = Modifier.weight(1f))
         Text(value, color = valueColor, fontWeight = FontWeight.Medium)

@@ -42,6 +42,16 @@ Versioni provate: core esp32 **3.3.7** (con la 4.0.0 non compila: manca `mbedtls
 
 Dal firmware 1.5.0 il Nesso ha un servizio Bluetooth di controllo (UUID `6f6a2000-…`, descritto in `NessoN1_Suite.ino` sopra `appCtlInit()`) usato dall'app Android "Nesso N1": rete Wi-Fi (scansione, prova, ora da internet), ora del telefono, pagine, timeout dello schermo, TV via IR, "trova il Nesso", meteo e posizione dal telefono (Open-Meteo, senza chiave), chiave OpenWeatherMap e pagina COMPANION viva anche senza PC. Il Nesso accetta fino a 3 collegamenti Bluetooth insieme, quindi il telefono lo vede anche col PC collegato come mouse.
 
+Dalla 1.6.0 l'app ha anche le schede **GPS** (mappa OpenStreetMap, viaggio, punto di ritorno, apri in Maps) e **LoRa** (chat Meshtastic con tastiera, nodi con mappa e distanza, preset e canali).
+
+### Nesso N1: pagine GPS, WIFI e LORA (1.6.0)
+
+Su queste pagine KEY2 cambia vista e il tocco fa l'azione della vista.
+
+- **GPS**: STATO (fix, satelliti, DOP), CIELO (radar dei satelliti per elevazione e azimut, colore = segnale, pieno = usato nel fix), POSIZIONE, VIAGGIO (velocità grande, distanza, massima/media, tempo in movimento; 2 tocchi = azzera), TORNA AL PUNTO (2 tocchi = salva dove sei, poi freccia e distanza). Il GPS, una volta acceso, resta letto anche sulle altre pagine così il viaggio continua a contare.
+- **WIFI**: RETI (per segnale, tocco = dettagli con canale, sicurezza, BSSID e tasto MISURA), CANALI (grafico 1-13 e canale consigliato fra 1/6/11), MISURA (segnale dal vivo di una rete con grafico e min/media/max), CONNESSIONE (IP, router, DNS, ping al router e a 8.8.8.8, tempo DNS, internet sì/no). Le scansioni sono asincrone.
+- **LORA**: nodo Meshtastic EU_868, preset predefinito **MediumFast**. CHAT (messaggi, INVIA con frasi pronte; "ripetuto" quando un altro nodo ripete il tuo), NODI (nome, RSSI/SNR, hop, batteria, distanza col GPS), RADIO (tocco = cambia preset, salvato), RICERCA PRESET (ascolta ogni preset 25 s e tiene quello con più traffico). Legge testo, NodeInfo, posizione e telemetria; trasmette testo e la propria NodeInfo, non ripete i pacchetti degli altri e rispetta il 10% di trasmissione orario EU. Fino a 3 canali in più (nome + PSK base64) si aggiungono dall'app.
+
 Il sorgente dell'app è nella cartella [`android/`](android/) (Kotlin + Compose): `cd android` e `gradlew assembleDebug`, l'APK esce in `android/app/build/outputs/apk/debug/`.
 
 ## Uso
