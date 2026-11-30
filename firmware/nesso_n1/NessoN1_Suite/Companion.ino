@@ -64,6 +64,11 @@ uint32_t compUpdAt = 0;                         // quando è stato chiesto l'agg
 struct { bool down = false; uint32_t since = 0; bool longDone = false; } ck;
 
 bool companionPcConnected(){ return cs.everData && millis() - cs.last < COMP_TIMEOUT_MS; }
+// Telefono: l'app Android "Nesso N1" manda un battito via BLE (comando "phone") quando
+// la modalita' companion e' attiva; finche' arriva, la faccia resta viva anche senza PC.
+uint32_t compPhoneLast = 0;
+void companionPhoneBeat(){ compPhoneLast = millis(); }
+bool companionPhoneLive(){ return compPhoneLast && millis() - compPhoneLast < COMP_TIMEOUT_MS; }
 void renderCompanion();
 
 // ---- installazione dell'app via tastiera Bluetooth ----
@@ -223,6 +228,12 @@ void rotSave(){
   rotPrefs.putChar("l", rotSignL); rotPrefs.putChar("p", rotSignP);
   rotPrefs.end();
 }
+void autoRotate(bool force);
+void compRotSet(char axis, int8_t v){   // dall'app Android, come "#rot l -1" da seriale
+  if(axis == 'l') rotSignL = v; else rotSignP = v;
+  rotSave(); autoRotate(true);
+}
+int compRotSign(char axis){ return axis == 'l' ? rotSignL : rotSignP; }
 void autoRotate(bool force){
   bool fixed = page == PG_LEVEL || page == PG_GAME || page == PG_MOUSE;
   if(!force && (fixed || millis() - rotLast < 200)) return;   // ~5 letture al secondo
@@ -413,7 +424,8 @@ void compTopBar(){
   cc.drawRoundRect(bx, 3, 18, 9, 2, TFT_WHITE); cc.fillRect(bx + 18, 5, 2, 5, TFT_WHITE);
   if(gLevel >= 0) cc.fillRect(bx + 2, 5, constrain(gLevel, 0, 100) * 14 / 100, 5, gLevel > 50 ? TFT_GREEN : (gLevel > 20 ? TFT_ORANGE : TFT_RED));
   if(gChg) compText("+", bx - 7, 3, TFT_YELLOW);
-  compText(companionPcConnected() ? "PC" : "--", bx - 22, 3, companionPcConnected() ? rgb(80, 220, 110) : COL_MUTED);
+  bool tel = !companionPcConnected() && companionPhoneLive();
+  compText(companionPcConnected() ? "PC" : tel ? "TEL" : "--", bx - (tel ? 28 : 22), 3, (companionPcConnected() || tel) ? rgb(80, 220, 110) : COL_MUTED);
 }
 
 // striscia in basso per musica/video: titolo che scorre e barra del tempo
@@ -517,7 +529,7 @@ void renderCompanion(){
   compTopBar();
   bool justInstalled = compInstallAt && now - compInstallAt < 15000 && !companionPcConnected();
   if(compTyping >= 0 || justInstalled){ compTypingScreen(now); cc.pushSprite(0, 0); return; }
-  if(!companionPcConnected() || compShowQr){ compInstall(now); cc.pushSprite(0, 0); return; }
+  if((!companionPcConnected() && !companionPhoneLive()) || compShowQr){ compInstall(now); cc.pushSprite(0, 0); return; }
   if(compView == 1){ compViewClaude(now); cc.pushSprite(0, 0); return; }
   if(compView == 2){ compViewClock(now); cc.pushSprite(0, 0); return; }
 

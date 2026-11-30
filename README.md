@@ -36,6 +36,12 @@ Per pubblicare una nuova versione: aggiorna i file, alza il numero in `version.j
 
 Board `esp32:esp32:arduino_nesso_n1`, librerie elencate in cima a `NessoN1_Suite.ino`. Le credenziali (Wi-Fi, chiave OpenWeatherMap) vanno in `secrets.h` (copia `secrets.example.h`), che **non** va su GitHub. Il binario pubblicato qui è compilato senza credenziali: il Wi-Fi si imposta dalla pagina SETUP via Bluetooth.
 
+Versioni provate: core esp32 **3.3.7** (con la 4.0.0 non compila: manca `mbedtls/aes.h`) e RadioLib **7.x** (la 8.0 ha cambiato `SX1262::begin`).
+
+### Nesso N1: app Android
+
+Dal firmware 1.5.0 il Nesso ha un servizio Bluetooth di controllo (UUID `6f6a2000-…`, descritto in `NessoN1_Suite.ino` sopra `appCtlInit()`) usato dall'app Android "Nesso N1": rete Wi-Fi (scansione, prova, ora da internet), ora del telefono, pagine, timeout dello schermo, TV via IR, "trova il Nesso", meteo e posizione dal telefono (Open-Meteo, senza chiave), chiave OpenWeatherMap e pagina COMPANION viva anche senza PC. Il Nesso accetta fino a 3 collegamenti Bluetooth insieme, quindi il telefono lo vede anche col PC collegato come mouse.
+
 ## Uso
 
 Compare un'icona vicino all'orologio (se non la vedi, guarda nella freccia `^` delle icone nascoste). Col tasto destro trovi:

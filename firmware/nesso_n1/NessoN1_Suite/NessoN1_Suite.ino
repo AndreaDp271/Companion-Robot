@@ -59,6 +59,7 @@
 #define OWM_API_KEY ""
 #endif
 #define TZ_INFO    "CET-1CEST,M3.5.0,M10.5.0/3"   // ora legale Italia
+#define FW_VERSION "1.5.0"   // riportata all'app Android "Nesso N1" (servizio BLE di controllo)
 
 #include <M5Unified.h>
 #include <WiFi.h>
@@ -107,6 +108,11 @@ void companionKey(bool down);
 void autoRotate(bool force);   // rotazione automatica con l'accelerometro (Companion.ino)
 void rotLoad();
 bool companionPcConnected();
+bool companionPhoneLive();
+void companionPhoneBeat();
+void compParse(const String& line);
+void compRotSet(char axis, int8_t v);
+int  compRotSign(char axis);
 enum { PG_COMP, PG_DRAW, PG_LEVEL, PG_WIFI, PG_LORA, PG_IR, PG_TORCH, PG_CRONO, PG_GAME, PG_MOUSE, PG_GPS, PG_WEATHER, PG_SETUP, PG_COUNT };
 int page = PG_COMP;
 const char* TITLE[] = { "COMPANION", "DISEGNO", "BOLLA", "WIFI", "LORA", "IR", "TORCIA", "CRONO", "GIOCO", "MOUSE", "GPS", "METEO", "SETUP" };
@@ -171,6 +177,34 @@ void wifiCredsForget(){
   wifiPrefs.clear();
   wifiPrefs.end();
   gWifiSsid = WIFI_SSID; gWifiPass = WIFI_PASS;
+}
+
+// ---- IMPOSTAZIONI DALL'APP (chiave OpenWeatherMap, posizione, timeout schermo) ----
+// Scritte dall'app Android via BLE e salvate in memoria non volatile: la chiave
+// OWM di secrets.h resta il default, la posizione del telefono sostituisce il fix
+// GPS quando il modulo GPS non c'e'.
+Preferences cfgPrefs;
+String gOwmKey = OWM_API_KEY;
+bool   gLocValid = false;
+double gLocLat = 0, gLocLon = 0;
+void cfgLoad(){
+  cfgPrefs.begin("cfg", true);
+  String k = cfgPrefs.getString("owm", "");
+  if (k.length() > 0) gOwmKey = k;
+  gLocValid = cfgPrefs.getBool("loc", false);
+  gLocLat = cfgPrefs.getDouble("lat", 0);
+  gLocLon = cfgPrefs.getDouble("lon", 0);
+  cfgPrefs.end();
+}
+void cfgSaveOwm(const String& k){
+  cfgPrefs.begin("cfg", false); cfgPrefs.putString("owm", k); cfgPrefs.end();
+  gOwmKey = k.length() ? k : String(OWM_API_KEY);
+}
+void cfgSaveLoc(double lat, double lon){
+  cfgPrefs.begin("cfg", false);
+  cfgPrefs.putBool("loc", true); cfgPrefs.putDouble("lat", lat); cfgPrefs.putDouble("lon", lon);
+  cfgPrefs.end();
+  gLocValid = true; gLocLat = lat; gLocLon = lon;
 }
 
 // ---- LoRa SX1262 ----
@@ -468,8 +502,11 @@ void drawWxIcon(int cx, int cy, int r, int cat, uint32_t t){
 }
 
 bool weatherFetch(){
-  if (!gps.location.isValid()){ wxState = "serve un fix GPS"; return false; }
-  double lat = gps.location.lat(), lon = gps.location.lng();
+  double lat, lon;
+  if (gps.location.isValid()){ lat = gps.location.lat(); lon = gps.location.lng(); }
+  else if (gLocValid){ lat = gLocLat; lon = gLocLon; }   // posizione mandata dall'app
+  else { wxState = "serve GPS o app"; return false; }
+  if (gOwmKey.length() == 0){ wxState = "manca chiave OWM"; return false; }
 
   wxBusy = true; wxState = "connessione WiFi..."; render();
   WiFi.persistent(false);
@@ -493,7 +530,7 @@ bool weatherFetch(){
     char url[220];
     snprintf(url, sizeof(url),
       "https://api.openweathermap.org/data/2.5/weather?lat=%.6f&lon=%.6f&appid=%s&units=metric&lang=it",
-      lat, lon, OWM_API_KEY);
+      lat, lon, gOwmKey.c_str());
     if (http.begin(client, url)){
       int code = http.GET();
       if (code == 200){
@@ -522,7 +559,7 @@ bool weatherFetch(){
     char url2[220];
     snprintf(url2, sizeof(url2),
       "https://api.openweathermap.org/data/2.5/forecast?lat=%.6f&lon=%.6f&appid=%s&units=metric&lang=it&cnt=%d",
-      lat, lon, OWM_API_KEY, WX_FC_N);
+      lat, lon, gOwmKey.c_str(), WX_FC_N);
     if (http2.begin(client, url2)){
       int code2 = http2.GET();
       if (code2 == 200){
@@ -572,9 +609,14 @@ class SharedBleServerCB : public NimBLEServerCallbacks {
     // (anche 30-50 ms) -> per il mouse i movimenti arriverebbero "a raffica"
     // invece che fluidi. Chiedo un intervallo corto (7.5-15 ms) per chiunque si connetta.
     s->updateConnParams(info.getConnHandle(), 6, 12, 0, 400);
+    // Piu' centrali insieme (PC come mouse/tastiera + telefono con l'app): dopo una
+    // connessione NimBLE smette di pubblicizzarsi, quindi riparto se c'e' ancora posto,
+    // altrimenti col PC collegato il telefono non vedrebbe mai il Nesso.
+    if (s->getConnectedCount() < CONFIG_BT_NIMBLE_MAX_CONNECTIONS) NimBLEDevice::startAdvertising();
   }
   void onDisconnect(NimBLEServer* s, NimBLEConnInfo& info, int reason) override {
-    bleConnected = false; NimBLEDevice::startAdvertising();
+    // qui la connessione chiusa e' gia' tolta dal conteggio (NimBLEServer.cpp)
+    bleConnected = s->getConnectedCount() > 0; NimBLEDevice::startAdvertising();
   }
 };
 void bleStackInit(){
@@ -1367,8 +1409,8 @@ void renderWeather(){
   canvas.fillSprite(COL_BG); statusBar();
   canvas.setTextFont(&fonts::Font0); canvas.setTextDatum(middle_center);
   bool haveFix = gps.location.isValid();
-  canvas.setTextColor(haveFix?TFT_GREEN:TFT_ORANGE, COL_BG);
-  canvas.drawString(haveFix?"GPS: fix ok":"GPS: in attesa...", W/2, BAR_H+8);
+  canvas.setTextColor((haveFix||gLocValid)?TFT_GREEN:TFT_ORANGE, COL_BG);
+  canvas.drawString(haveFix?"GPS: fix ok":(gLocValid?"posizione: app":"GPS: in attesa..."), W/2, BAR_H+8);
   canvas.setTextDatum(top_left);
 
   if (wxHaveData){
@@ -1515,6 +1557,218 @@ void handleTap(int x,int y){
   }
 }
 
+// ================= APP ANDROID "Nesso N1" (servizio BLE di controllo) ==========
+// Un secondo servizio GATT accanto a quello di config WiFi, per l'app Android:
+//   CMD (write)          righe di testo, campi separati da TAB:  comando\targ1\targ2...
+//   STATO (read/notify)  JSON compatto con batteria, pagina, rete, versione... (ogni 3 s)
+//   EVENTI (notify)      risposte ai comandi, una riga per notifica (es. le reti trovate)
+// Comandi:
+//   status | time\t<epoch> | wifi\t<ssid>\t<pass> | forget | scan | test | ntp
+//   owm\t<chiave> | loc\t<lat>\t<lon> | wx | wxset\t<temp>\t<perc>\t<um>\t<press>\t<vento>\t<cat>\t<descr>
+//   wxfc\t<n>\t(<epoch>\t<temp>\t<cat>)xN | page\t<n> | scr\t<0-5> | ir\ton|off
+//   find | wake | rot\tl|p\t1|-1 | comp\t<riga del protocollo companion> | phone
+// La callback BLE gira nel task di NimBLE: mette solo la riga in coda, i comandi
+// (che usano WiFi, schermo, IR...) li esegue loop() con appCtlPoll().
+#define APPCTL_SVC_UUID "6f6a2000-b5a3-4393-a0a9-e50e24dcca9e"
+#define APPCTL_CMD_UUID "6f6a2001-b5a3-4393-a0a9-e50e24dcca9e"
+#define APPCTL_STA_UUID "6f6a2002-b5a3-4393-a0a9-e50e24dcca9e"
+#define APPCTL_EVT_UUID "6f6a2003-b5a3-4393-a0a9-e50e24dcca9e"
+#define ACTL_LINE 200
+NimBLECharacteristic *actlCmd = nullptr, *actlSta = nullptr, *actlEvt = nullptr;
+QueueHandle_t actlQ = nullptr;
+
+class AppCtlCB : public NimBLECharacteristicCallbacks {
+  void onWrite(NimBLECharacteristic* c, NimBLEConnInfo& info) override {
+    std::string v = c->getValue();
+    if (!actlQ || v.empty()) return;
+    char buf[ACTL_LINE];
+    size_t n = v.size() < ACTL_LINE - 1 ? v.size() : ACTL_LINE - 1;
+    memcpy(buf, v.data(), n); buf[n] = 0;
+    xQueueSend(actlQ, buf, 0);   // coda piena: il comando si perde, l'app riprova
+  }
+};
+void appCtlInit(){
+  bleStackInit();
+  actlQ = xQueueCreate(12, ACTL_LINE);
+  NimBLEService* svc = gBleServer->createService(APPCTL_SVC_UUID);
+  actlCmd = svc->createCharacteristic(APPCTL_CMD_UUID, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
+  actlSta = svc->createCharacteristic(APPCTL_STA_UUID, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
+  actlEvt = svc->createCharacteristic(APPCTL_EVT_UUID, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
+  static AppCtlCB cb;
+  actlCmd->setCallbacks(&cb);
+  actlSta->setValue(std::string("{}"));
+  actlEvt->setValue(std::string(""));
+  // timeout schermo scelto dall'app (salvato)
+  cfgPrefs.begin("cfg", true); scrIdx = constrain(cfgPrefs.getInt("scr", scrIdx), 0, NUM_SCR - 1); cfgPrefs.end();
+}
+
+void appEvt(const String& s){
+  if (!actlEvt) return;
+  actlEvt->setValue(std::string(s.c_str()));
+  if (bleConnected) actlEvt->notify();
+  delay(8);   // lascia respirare lo stack quando arrivano tante righe di fila (scansione)
+}
+String jsonEsc(const String& s){
+  String o; o.reserve(s.length() + 4);
+  for (size_t i = 0; i < s.length(); i++){
+    char c = s[i];
+    if (c == '"' || c == '\\'){ o += '\\'; o += c; }
+    else if ((uint8_t)c >= 0x20) o += c;
+  }
+  return o;
+}
+void appStatusPush(){
+  if (!actlSta) return;
+  char b[300];
+  snprintf(b, sizeof(b),
+    "{\"fw\":\"%s\",\"bat\":%d,\"mv\":%d,\"chg\":%d,\"pg\":%d,\"on\":%d,\"ssid\":\"%s\",\"owm\":%d,"
+    "\"loc\":%d,\"gps\":%d,\"scr\":%d,\"t\":%ld,\"pc\":%d,\"tel\":%d,\"rl\":%d,\"rp\":%d,\"wx\":%d}",
+    FW_VERSION, gLevel, (int)M5.Power.getBatteryVoltage(), gChg ? 1 : 0, page, screenOn ? 1 : 0,
+    jsonEsc(gWifiSsid).c_str(), gOwmKey.length() > 0 ? 1 : 0, gLocValid ? 1 : 0,
+    gps.location.isValid() ? 1 : 0, scrIdx, (long)time(nullptr),
+    companionPcConnected() ? 1 : 0, companionPhoneLive() ? 1 : 0,
+    compRotSign('l'), compRotSign('p'), wxHaveData ? 1 : 0);
+  actlSta->setValue(std::string(b));
+  if (bleConnected) actlSta->notify();
+}
+
+bool appWifiConnect(uint32_t ms){
+  WiFi.persistent(false);
+  WiFi.mode(WIFI_OFF); delay(150);
+  WiFi.mode(WIFI_STA); delay(150);
+  WiFi.begin(gWifiSsid.c_str(), gWifiPass.c_str());
+  uint32_t t0 = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < ms) delay(200);
+  return WiFi.status() == WL_CONNECTED;
+}
+void appWifiScan(){
+  WiFi.mode(WIFI_STA); WiFi.disconnect(); delay(50);
+  int n = WiFi.scanNetworks();
+  wifiN = n;
+  for (int i = 0; i < n && i < 10; i++){ wSSID[i] = WiFi.SSID(i); wRSSI[i] = WiFi.RSSI(i); }
+  appEvt("scan\t" + String(n));
+  for (int i = 0; i < n && i < 25; i++){
+    if (WiFi.SSID(i).length() == 0) continue;   // reti nascoste
+    bool open = WiFi.encryptionType(i) == WIFI_AUTH_OPEN;
+    appEvt("net\t" + String(WiFi.RSSI(i)) + "\t" + (open ? "0" : "1") + "\t" + WiFi.SSID(i));
+  }
+  appEvt("scanend");
+  WiFi.scanDelete(); WiFi.mode(WIFI_OFF);
+  if (page == PG_WIFI) render();
+}
+
+void appCmd(String line){
+  while (line.length() && (line.endsWith("\n") || line.endsWith("\r"))) line.remove(line.length() - 1);
+  String f[20]; int n = 0, from = 0;
+  while (n < 20){
+    int t = line.indexOf('\t', from);
+    if (t < 0){ f[n++] = line.substring(from); break; }
+    f[n++] = line.substring(from, t); from = t + 1;
+  }
+  String c = f[0];
+  if (c == "status"){ /* solo stato */ }
+  else if (c == "time" && n >= 2){
+    long e = f[1].toInt();
+    if (e > 1600000000L){ struct timeval tv; tv.tv_sec = e; tv.tv_usec = 0; settimeofday(&tv, nullptr); appEvt("ok\ttime"); }
+    else appEvt("err\ttime\tora non valida");
+  }
+  else if (c == "wifi" && n >= 3 && f[1].length()){
+    wifiCredsSave(f[1], f[2]);
+    if (wcfgStatChr) wcfgStatChr->setValue(std::string("salvato: ") + f[1].c_str());
+    appEvt("ok\twifi\t" + f[1]);
+  }
+  else if (c == "forget"){ wifiCredsForget(); appEvt("ok\tforget"); }
+  else if (c == "scan"){ appWifiScan(); }
+  else if (c == "test"){
+    if (gWifiSsid.length() == 0){ appEvt("test\tfail\tnessuna rete salvata"); }
+    else if (appWifiConnect(15000)){
+      appEvt("test\tok\t" + WiFi.localIP().toString() + "\t" + String(WiFi.RSSI()));
+      WiFi.disconnect(true); WiFi.mode(WIFI_OFF);
+    } else {
+      int st = WiFi.status();
+      appEvt("test\tfail\t" + String(st == WL_NO_SSID_AVAIL ? "rete non trovata" : st == WL_CONNECT_FAILED ? "password errata?" : "timeout"));
+      WiFi.mode(WIFI_OFF);
+    }
+  }
+  else if (c == "ntp"){ bool ok = ntpSync(); appEvt(String("ntp\t") + (ok ? "ok" : "fail") + "\t" + ntpState); }
+  else if (c == "owm" && n >= 2){ f[1].trim(); cfgSaveOwm(f[1]); appEvt("ok\towm"); }
+  else if (c == "loc" && n >= 3){
+    double la = f[1].toDouble(), lo = f[2].toDouble();
+    if (la >= -90 && la <= 90 && lo >= -180 && lo <= 180 && (la != 0 || lo != 0)){ cfgSaveLoc(la, lo); appEvt("ok\tloc"); }
+    else appEvt("err\tloc\tposizione non valida");
+  }
+  else if (c == "wx"){
+    bool ok = weatherFetch();
+    appEvt(String("wx\t") + (ok ? "ok" : "fail") + "\t" + wxState);
+    if (page == PG_WEATHER) render();
+  }
+  else if (c == "wxset" && n >= 8){   // meteo calcolato dal telefono (Open-Meteo): niente WiFi ne' chiave
+    wxTemp = f[1].toFloat(); wxFeels = f[2].toFloat(); wxHum = f[3].toFloat();
+    wxPress = f[4].toFloat(); wxWindSpd = f[5].toFloat();
+    wxCat = constrain((int)f[6].toInt(), 0, (int)WX_OTHER); wxDesc = f[7];
+    wxHaveData = true; wxUpdated = millis(); wxState = "dal telefono";
+    appEvt("ok\twxset");
+    if (page == PG_WEATHER) render();
+  }
+  else if (c == "wxfc" && n >= 2){
+    int k = constrain((int)f[1].toInt(), 0, WX_FC_N);
+    int got = 0;
+    for (int i = 0; i < k && 2 + i * 3 + 2 < n; i++){
+      wxFcTime[i] = (uint32_t)f[2 + i * 3].toInt();
+      wxFcTemp[i] = f[3 + i * 3].toFloat();
+      wxFcCat[i]  = constrain((int)f[4 + i * 3].toInt(), 0, (int)WX_OTHER);
+      got++;
+    }
+    wxFcCount = got;
+    appEvt("ok\twxfc");
+    if (page == PG_WEATHER) render();
+  }
+  else if (c == "page" && n >= 2){
+    int p = f[1].toInt();
+    if (p >= 0 && p < PG_COUNT){ wakeScreen(); page = p; onEnter(); appEvt("ok\tpage"); }
+    else appEvt("err\tpage\tpagina inesistente");
+  }
+  else if (c == "scr" && n >= 2){
+    scrIdx = constrain((int)f[1].toInt(), 0, NUM_SCR - 1);
+    cfgPrefs.begin("cfg", false); cfgPrefs.putInt("scr", scrIdx); cfgPrefs.end();
+    lastActivity = millis();
+    appEvt("ok\tscr");
+    if (page == PG_SETUP) render();
+  }
+  else if (c == "ir" && n >= 2){
+    irInit();
+    if (f[1] == "on") irTvOn(); else irTvOff();
+    appEvt("ok\tir");
+  }
+  else if (c == "find"){   // "dov'e' il Nesso?": suona e accende lo schermo
+    wakeScreen();
+    for (int i = 0; i < 4; i++){ M5.Speaker.tone(i % 2 ? 2000 : 2800, 180); setLed(true); delay(230); setLed(false); delay(70); }
+    appEvt("ok\tfind");
+  }
+  else if (c == "wake"){ wakeScreen(); lastActivity = millis(); appEvt("ok\twake"); }
+  else if (c == "rot" && n >= 3 && f[1].length()){
+    compRotSet(f[1][0] == 'l' ? 'l' : 'p', f[2].toInt() < 0 ? -1 : 1);
+    appEvt("ok\trot");
+  }
+  else if (c == "comp" && n >= 2){
+    companionPhoneBeat();
+    compParse(f[1]);
+    if (f[1].startsWith("M ") && page == PG_COMP && !screenOn) wakeScreen();
+  }
+  else if (c == "phone"){ companionPhoneBeat(); }
+  else appEvt("err\t" + c + "\tcomando sconosciuto");
+  appStatusPush();
+}
+
+void appCtlPoll(){
+  if (!actlQ) return;
+  char buf[ACTL_LINE];
+  int budget = 4;   // poche righe per giro: i pulsanti restano reattivi
+  while (budget-- > 0 && xQueueReceive(actlQ, buf, 0) == pdTRUE) appCmd(String(buf));
+  static uint32_t lastSta = 0;
+  if (bleConnected && millis() - lastSta > 3000){ lastSta = millis(); appStatusPush(); }
+}
+
 // ================= SETUP / LOOP ===============================
 void setup(){
   auto cfg = M5.config(); cfg.serial_baudrate=115200; M5.begin(cfg);
@@ -1525,6 +1779,7 @@ void setup(){
   shiftTime(0);                            // attiva clock; default poi impostabile
   { struct timeval tv; tv.tv_sec=1717243200; tv.tv_usec=0; settimeofday(&tv,nullptr); } // ~01/06/2024 12:00 UTC
   wifiCredsLoad();                         // se e' stata salvata una rete via BLE, usa quella
+  cfgLoad();                               // chiave meteo e posizione salvate dall'app
   rotLoad();                               // verso dell'accelerometro per la rotazione automatica
   // BLE sempre attivo dal boot (prima partiva solo entrando in MOUSE o in
   // SETUP>WIFI, quindi il dispositivo non appariva finche' non ci navigavi):
@@ -1532,6 +1787,7 @@ void setup(){
   // HID sia per scrivere le credenziali WiFi.
   mouseInit();
   wifiCfgInit();
+  appCtlInit();                            // servizio per l'app Android (prima dell'advertising)
   bleAdvertiseStart();
   Serial.println("\n=== Nesso N1 Suite (verticale) ===");
   M5.Speaker.tone(2000,90);
@@ -1542,6 +1798,7 @@ void setup(){
 void loop(){
   M5.update();
   companionPollSerial();   // dati dal PC (Desktop Companion): letti sempre, su qualsiasi pagina
+  appCtlPoll();            // comandi dall'app Android via BLE (anche a schermo spento)
   // batteria: leggo il fuel gauge solo ogni 2 s. L'I2C continuo ad ogni loop
   // disturbava la lettura dei pulsanti (anch'essi su I2C) -> falsi KEY1.
   static uint32_t lastBatt=0;
@@ -1565,7 +1822,7 @@ void loop(){
     return;
   }
   uint32_t scrTo = SCR_TIMEOUTS[scrIdx];
-  bool compLive = page==PG_COMP && companionPcConnected();   // il companion resta acceso col PC collegato
+  bool compLive = page==PG_COMP && (companionPcConnected() || companionPhoneLive());   // il companion resta acceso col PC collegato
   if(scrTo>0 && page!=PG_TORCH && page!=PG_GAME && !compLive && millis()-lastActivity>scrTo){ sleepScreen(); return; }
 
   if(millis()-lastBlink>800){ lastBlink=millis(); ledOn=!ledOn; setLed(ledOn); }
