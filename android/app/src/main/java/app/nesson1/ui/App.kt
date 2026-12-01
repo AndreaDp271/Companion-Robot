@@ -530,12 +530,10 @@ private fun WifiDialog(preset: WifiNet?, onDismiss: () -> Unit, onSave: (String,
 private fun WeatherTab(vm: MainViewModel, s: NessoStatus?, withLocation: (() -> Unit) -> Unit) {
     val w by vm.weather.collectAsState()
     val busy by vm.weatherBusy.collectAsState()
-    var key by rememberSaveable { mutableStateOf(vm.owmKey) }
-    var showKey by remember { mutableStateOf(false) }
 
     Section(
         "Meteo dal telefono",
-        "Il telefono prende posizione e meteo (Open-Meteo, gratis e senza chiave) e li manda alla pagina METEO del Nesso. Non servono né Wi-Fi né GPS sul Nesso.",
+        "Il telefono prende posizione e meteo (Open-Meteo, gratis e senza chiave) e li manda alla pagina METEO del Nesso: ora, prossime 12 ore e 5 giorni. Non servono né Wi-Fi né GPS sul Nesso.",
     ) {
         Button(onClick = { withLocation { vm.pushPhoneWeather() } }, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
             if (busy) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
@@ -562,32 +560,30 @@ private fun WeatherTab(vm: MainViewModel, s: NessoStatus?, withLocation: (() -> 
                     }
                 }
             }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            wx.days.forEachIndexed { i, d ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(if (i == 0) "Oggi" else fmtTime(d.time, "EEE d").replaceFirstChar { it.uppercase() }, modifier = Modifier.width(72.dp),
+                        color = if (i == 0) Accent else MaterialTheme.colorScheme.onSurface)
+                    Text(Weather.describe(d.code), color = Muted, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.bodySmall)
+                    if (d.rain >= 20) Text("${d.rain}%  ", color = Color(0xFF60A5FA), style = MaterialTheme.typography.bodySmall)
+                    Text("${d.min.roundToInt()}° / ", color = Color(0xFF60A5FA))
+                    Text("${d.max.roundToInt()}°", fontWeight = FontWeight.SemiBold)
+                }
+            }
         }
     }
 
-    Section("Sul Nesso") {
+    Section("Sul Nesso", "Con il Wi-Fi impostato il Nesso scarica il meteo da solo (Open-Meteo, senza chiave) quando apri la pagina METEO e i dati hanno più di 30 minuti.") {
         InfoRow("Posizione", when { s?.gps == 1 -> "GPS"; s?.loc == 1 -> "dal telefono"; else -> "nessuna" },
             if (s?.gps == 1 || s?.loc == 1) Good else Warn)
-        InfoRow("Chiave OpenWeatherMap", if (s?.owm == 1) "impostata" else "manca", if (s?.owm == 1) Good else Muted)
+        InfoRow("Wi-Fi", s?.ssid?.ifEmpty { "non impostato" } ?: "…", if (s?.ssid.isNullOrEmpty()) Muted else Good)
         InfoRow("Dati meteo", if (s?.wx == 1) "presenti" else "nessuno", if (s?.wx == 1) Good else Muted)
-        TextButton(onClick = { vm.goPage(Proto.PAGE_WEATHER) }) { Text("Mostra la pagina METEO") }
-    }
-
-    Section(
-        "OpenWeatherMap (facoltativo)",
-        "Per far aggiornare il meteo al Nesso da solo via Wi-Fi (tasto KEY2 sulla pagina METEO). Chiave gratuita da openweathermap.org.",
-    ) {
-        OutlinedTextField(
-            key, { key = it }, label = { Text("Chiave API") }, singleLine = true, modifier = Modifier.fillMaxWidth(),
-            visualTransformation = if (showKey) VisualTransformation.None else PasswordVisualTransformation(),
-            trailingIcon = {
-                IconButton(onClick = { showKey = !showKey }) { Icon(if (showKey) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility, "Mostra") }
-            },
-        )
         BusyLine(vm)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            FilledTonalButton(onClick = { vm.saveOwm(key) }) { Text("Salva chiave") }
-            FilledTonalButton(onClick = { vm.nessoWeatherRefresh() }, enabled = s?.owm == 1 && !s?.ssid.isNullOrEmpty()) { Text("Aggiorna dal Nesso") }
+            FilledTonalButton(onClick = { vm.nessoWeatherRefresh() }, enabled = !s?.ssid.isNullOrEmpty() && (s?.gps == 1 || s?.loc == 1)) { Text("Aggiorna dal Nesso") }
+            TextButton(onClick = { vm.goPage(Proto.PAGE_WEATHER) }) { Text("Mostra pagina") }
         }
     }
 }

@@ -52,6 +52,18 @@ Su queste pagine KEY2 cambia vista e il tocco fa l'azione della vista.
 - **WIFI**: RETI (per segnale, tocco = dettagli con canale, sicurezza, BSSID e tasto MISURA), CANALI (grafico 1-13 e canale consigliato fra 1/6/11), MISURA (segnale dal vivo di una rete con grafico e min/media/max), CONNESSIONE (IP, router, DNS, ping al router e a 8.8.8.8, tempo DNS, internet sì/no). Le scansioni sono asincrone.
 - **LORA**: nodo Meshtastic EU_868, preset predefinito **MediumFast**. CHAT (messaggi, INVIA con frasi pronte; "ripetuto" quando un altro nodo ripete il tuo), NODI (nome, RSSI/SNR, hop, batteria, distanza col GPS), RADIO (tocco = cambia preset, salvato), RICERCA PRESET (ascolta ogni preset 25 s e tiene quello con più traffico). Legge testo, NodeInfo, posizione e telemetria; trasmette testo e la propria NodeInfo, non ripete i pacchetti degli altri e rispetta il 10% di trasmissione orario EU. Fino a 3 canali in più (nome + PSK base64) si aggiungono dall'app.
 
+### Nesso N1: le altre pagine (1.7.0)
+
+- **IR**: telecomando TV per Samsung, LG, Sony, Panasonic e Philips (o power multi-marca). Viste TELECOMANDO (power, muto, sorgente, VOL/CH che si ripetono tenendo premuto), NAVIGA (frecce, OK, menu, indietro), NUMERI, MARCA (salvata). Codici standard: qualche modello può usarne di diversi.
+- **TORCIA**: BIANCA (sopra = fredda/neutra/calda, sotto = intensità), COLORE RGB (colori pronti, rosso scuro per la notte, slider tinta/saturazione/luminosità da trascinare), EFFETTI (arcobaleno, respiro, candela, sirena, stroboscopio, SOS). Tutto salvato.
+- **CRONO**: CRONOMETRO con giri (migliore/peggiore), TIMER (preset e ±1m/±10s; allo scadere accende lo schermo, torna sulla pagina e suona anche da altre pagine), POMODORO 25/5 con pausa lunga ogni 4.
+- **GIOCO**: BIGLIA (inclinazione: stelle, stelle d'oro, buchi), SERPENTE (si guida trascinando il dito), RIFLESSI (tocca i cerchi, 3 vite). Record salvati.
+- **MOUSE**: tocco sul titolo = vista. AIR MOUSE (3 sensibilità, destro, blocca), TOUCHPAD (rotellina a destra), PRESENTAZIONE (avanti/indietro, F5, Esc, schermo nero, cronometro). KEY2 è il tasto sinistro (tenuto = trascina).
+- **METEO**: Open-Meteo senza chiave, scaricato dal Nesso via WiFi (da solo se i dati hanno più di 30 minuti) o mandato dall'app. Viste ORA (vento con direzione, alba/tramonto), PROSSIME ORE (grafico temperatura e pioggia), PROSSIMI GIORNI.
+- **SETUP**: ORA (H/M, NTP), BATTERIA (grafico delle ultime 4 ore e autonomia stimata), SCHERMO E SUONO (timeout, volume, pagina all'accensione), SISTEMA (info, dimentica WiFi, riavvia).
+
+Il tocco sui pulsanti vale anche qualche pixel fuori dal bordo; su CRONO tutta la striscia in basso è cliccabile.
+
 Il sorgente dell'app è nella cartella [`android/`](android/) (Kotlin + Compose): `cd android` e `gradlew assembleDebug`, l'APK esce in `android/app/build/outputs/apk/debug/`.
 
 ## Uso

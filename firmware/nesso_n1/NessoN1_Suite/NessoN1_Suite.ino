@@ -17,14 +17,20 @@
  *                 MISURA (segnale dal vivo di una rete), CONNESSIONE (IP, ping, DNS, internet)
  *    4) LORA    : nodo Meshtastic EU_868 (default MediumFast). KEY2 = vista: CHAT (INVIA = frasi pronte),
  *                 NODI (nome, segnale, hop, batteria, distanza), RADIO (tocco = preset), RICERCA PRESET
- *    5) IR      : spegni/accendi TV multi-marca. KEY2 = commuta, tocco = invia
- *    6) TORCIA  : schermo chiaro. KEY2 = intensita' (tonalita', il backlight non si dima)
- *    7) CRONO   : cronometro. KEY2 = avvia/pausa, tocco = azzera
- *    8) GIOCO   : biglia controllata con l'inclinazione. KEY2 = reset
- *    9) MOUSE   : air-mouse BLE HID (si accoppia a Windows come mouse). KEY2 = click, tocco = blocca/sblocca puntatore
+ *    5) IR      : telecomando TV (Samsung, LG, Sony, Panasonic, Philips o power multi-marca).
+ *                 KEY2 = vista: TELECOMANDO, NAVIGA, NUMERI, MARCA (salvata)
+ *    6) TORCIA  : KEY2 = modo: BIANCA (tocco sopra = temperatura, sotto = intensita'), COLORE RGB
+ *                 (tocco = selettore con colori pronti e slider tinta/saturazione/luminosita'), EFFETTI
+ *    7) CRONO   : KEY2 = vista: CRONOMETRO (giri), TIMER (suona anche fuori pagina), POMODORO (25/5/15).
+ *                 Comandi con i due pulsanti in basso
+ *    8) GIOCO   : BIGLIA (inclinazione), SERPENTE (tocco), RIFLESSI (tocco). KEY2 = gioco, record salvati
+ *    9) MOUSE   : mouse/tastiera BLE HID. Tocco sul titolo = vista: AIR MOUSE (sensibilita', destro, blocca),
+ *                 TOUCHPAD (rotellina a destra), PRESENTAZIONE (frecce, F5, Esc, nero). KEY2 = click / avanti
  *   10) GPS     : Quectel L80-M39 su UART (header 8 pin in alto). KEY2 = vista (stato/cielo/posizione/viaggio/torna al punto), tocco = ora dal GPS, 2 tocchi = azzera viaggio / salva punto
- *   11) METEO   : OpenWeatherMap via WIFI + posizione GPS. KEY2 = aggiorna
- *   12) SETUP   : KEY2 cicla ORA / BATTERIA / RISPARMIO / WIFI (config via BLE)
+ *   11) METEO   : Open-Meteo (senza chiave) via WiFi con la posizione del GPS o del telefono, oppure
+ *                 mandato dall'app. KEY2 = vista (ORA, PROSSIME ORE, PROSSIMI GIORNI), tocco = aggiorna
+ *   12) SETUP   : KEY2 = vista: ORA (H/M, NTP), BATTERIA (grafico 4 h, autonomia), SCHERMO E SUONO
+ *                 (timeout, volume, pagina all'accensione), SISTEMA (info, dimentica WiFi, riavvia)
  *
  *  NB: KEY1/KEY2 sono su IO expander I2C -> presenti con debounce anti-glitch.
  *
@@ -61,7 +67,7 @@
 #define OWM_API_KEY ""
 #endif
 #define TZ_INFO    "CET-1CEST,M3.5.0,M10.5.0/3"   // ora legale Italia
-#define FW_VERSION "1.6.0"   // riportata all'app Android "Nesso N1" (servizio BLE di controllo)
+#define FW_VERSION "1.7.0"   // riportata all'app Android "Nesso N1" (servizio BLE di controllo)
 
 #include <M5Unified.h>
 #include <WiFi.h>
@@ -104,6 +110,8 @@ M5Canvas canvas(&M5.Display);
 // usati come parametri (TBtn, Btn) devono essere dichiarati prima di ogni funzione.
 struct TBtn { int x, y, w, h; const char* lbl; uint16_t col; };
 struct Btn  { bool raw=false, state=false; uint32_t t=0; };   // debounce pulsanti
+// IR: pulsanti del telecomando (pagina IR)
+struct IrBtn { int x, y, w, h; int key; const char* lbl; };
 // Meshtastic (pagina LORA): canali, nodi sentiti, messaggi
 struct MChan { bool used; char name[13]; uint8_t key[32]; uint8_t keyLen; uint8_t hash; };
 struct MNode {
@@ -112,7 +120,9 @@ struct MNode {
   int8_t bat; float volt; bool pos; int32_t lat, lon; int32_t alt;
 };
 struct MMsg { uint32_t from, pid; time_t at; int16_t rssi; uint8_t ch; bool mine, relayed; String text; };
-bool hit(const TBtn& b, int px, int py) { return px>=b.x && px<b.x+b.w && py>=b.y && py<b.y+b.h; }
+// il dito copre piu' dei pochi pixel del disegno: il tocco vale anche 5 px fuori dal bordo
+const int HIT_PAD = 5;
+bool hit(const TBtn& b, int px, int py) { return px>=b.x-HIT_PAD && px<b.x+b.w+HIT_PAD && py>=b.y-HIT_PAD && py<b.y+b.h+HIT_PAD; }
 
 // ---- pagine ----
 // PG_COMP = Desktop Companion (occhioni che reagiscono al PC), vedi Companion.ino
@@ -801,18 +811,25 @@ bool gpsTimeSync(){
 // richieste impiegano qualche secondo, non ha senso rifarle di continuo.
 enum { WX_CLEAR, WX_CLOUDS, WX_RAIN, WX_STORM, WX_SNOW, WX_FOG, WX_OTHER };
 bool   wxBusy     = false;
-String wxState    = "KEY2 = aggiorna";
+String wxState    = "tocca = aggiorna";
 bool   wxHaveData = false;
-int    wxCat = WX_OTHER;
-float  wxTemp=0, wxFeels=0, wxHum=0, wxPress=0, wxWindSpd=0;
+int    wxCat = WX_OTHER, wxCode = -1; bool wxIsDay = true;
+float  wxTemp=0, wxFeels=0, wxHum=0, wxPress=0, wxWindSpd=0, wxWindDir=-1;
 String wxDesc = "";
-uint32_t wxUpdated = 0;   // millis() dell'ultimo aggiornamento riuscito
-int    wxView = 0;        // 0 = ATTUALE (con icona animata), 1 = PROSSIME ORE
-const int WX_FC_N = 5;
-uint32_t wxFcTime[WX_FC_N];
-float    wxFcTemp[WX_FC_N];
-int      wxFcCat[WX_FC_N];
-int      wxFcCount = 0;
+uint32_t wxUpdated = 0;      // millis() dell'ultimo aggiornamento
+time_t   wxUpdatedAt = 0;    // ora dell'ultimo aggiornamento (per "aggiornato alle")
+String   wxSource = "";      // "Nesso (WiFi)" o "telefono"
+time_t   wxSunrise = 0, wxSunset = 0;
+int    wxView = 0;           // 0 = ORA, 1 = PROSSIME ORE, 2 = PROSSIMI GIORNI
+// prossime 12 ore
+#define WX_HN 12
+uint32_t wxHTime[WX_HN]; float wxHTemp[WX_HN]; int8_t wxHRain[WX_HN]; int16_t wxHCode[WX_HN]; int wxHCount = 0;
+// prossimi 5 giorni
+#define WX_DN 5
+uint32_t wxDTime[WX_DN]; float wxDMax[WX_DN], wxDMin[WX_DN]; int8_t wxDRain[WX_DN]; int16_t wxDCode[WX_DN]; int wxDCount = 0;
+uint32_t wxTriedAt = 0;      // ultimo tentativo automatico (non riprovo a raffica)
+uint32_t pageEnterAt = 0;    // da quanto sono sulla pagina corrente
+
 
 int wxCatFromMain(const String& m){
   if (m=="Clear") return WX_CLEAR;
@@ -885,87 +902,96 @@ void drawWxIcon(int cx, int cy, int r, int cat, uint32_t t){
   }
 }
 
+// codice meteo WMO (Open-Meteo) -> categoria dell'icona e descrizione
+int wmoCat(int c){
+  if (c == 0 || c == 1) return WX_CLEAR;
+  if (c == 2 || c == 3) return WX_CLOUDS;
+  if ((c >= 51 && c <= 67) || (c >= 80 && c <= 82)) return WX_RAIN;
+  if (c >= 95) return WX_STORM;
+  if ((c >= 71 && c <= 77) || c == 85 || c == 86) return WX_SNOW;
+  if (c == 45 || c == 48) return WX_FOG;
+  return WX_OTHER;
+}
+const char* wmoDesc(int c){
+  switch (c){
+    case 0: return "sereno"; case 1: return "poco nuvoloso"; case 2: return "parz. nuvoloso"; case 3: return "coperto";
+    case 45: case 48: return "nebbia";
+    case 51: case 53: case 55: return "pioviggine"; case 56: case 57: return "pioviggine gelata";
+    case 61: return "pioggia debole"; case 63: return "pioggia"; case 65: return "pioggia forte";
+    case 66: case 67: return "pioggia gelata";
+    case 71: case 73: case 75: case 77: return "neve";
+    case 80: case 81: case 82: return "rovesci"; case 85: case 86: return "rovesci di neve";
+    case 95: return "temporale"; case 96: case 99: return "temporale e grandine";
+    default: return "variabile";
+  }
+}
+int catToWmo(int cat){ const int m[] = {0, 3, 61, 95, 71, 45, 2}; return m[constrain(cat, 0, 6)]; }
+const char* windDir(float d){ static const char* n[] = {"N","NE","E","SE","S","SO","O","NO"}; return d < 0 ? "" : n[((int)((d + 22.5f) / 45)) % 8]; }
+bool wxLocation(double& lat, double& lon){
+  if (gps.location.isValid()){ lat = gps.location.lat(); lon = gps.location.lng(); return true; }
+  if (gLocValid){ lat = gLocLat; lon = gLocLon; return true; }
+  return false;
+}
+
+// Open-Meteo: gratis e senza chiave. Ora + 12 ore + 5 giorni in una sola richiesta.
 bool weatherFetch(){
   double lat, lon;
-  if (gps.location.isValid()){ lat = gps.location.lat(); lon = gps.location.lng(); }
-  else if (gLocValid){ lat = gLocLat; lon = gLocLon; }   // posizione mandata dall'app
-  else { wxState = "serve GPS o app"; return false; }
-  if (gOwmKey.length() == 0){ wxState = "manca chiave OWM"; return false; }
-
+  if (!wxLocation(lat, lon)){ wxState = "serve GPS o il telefono"; return false; }
+  if (gWifiSsid.length() == 0){ wxState = "nessuna rete WiFi"; return false; }
   wxBusy = true; wxState = "connessione WiFi..."; render();
+  wifiScanWait();
   WiFi.persistent(false);
   WiFi.mode(WIFI_OFF); delay(150);
   WiFi.mode(WIFI_STA); delay(150);
   WiFi.begin(gWifiSsid.c_str(), gWifiPass.c_str());
   uint32_t t0 = millis();
-  while (WiFi.status()!=WL_CONNECTED && millis()-t0<15000) delay(200);
-  if (WiFi.status()!=WL_CONNECTED){
-    wxState = "WiFi fallito"; WiFi.mode(WIFI_OFF); wxBusy=false; return false;
-  }
-
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 15000) delay(200);
+  if (WiFi.status() != WL_CONNECTED){ wxState = "WiFi non collegato"; WiFi.mode(WIFI_OFF); wxBusy = false; return false; }
+  wxState = "scarico il meteo..."; render();
   bool ok = false;
-  WiFiClientSecure client;
-  client.setInsecure();
-
-  // --- meteo attuale ---
-  wxState = "richiesta meteo..."; render();
-  {
-    HTTPClient http;
-    char url[220];
-    snprintf(url, sizeof(url),
-      "https://api.openweathermap.org/data/2.5/weather?lat=%.6f&lon=%.6f&appid=%s&units=metric&lang=it",
-      lat, lon, gOwmKey.c_str());
-    if (http.begin(client, url)){
-      int code = http.GET();
-      if (code == 200){
-        String payload = http.getString();
-        JsonDocument doc;
-        if (!deserializeJson(doc, payload)){
-          wxTemp    = doc["main"]["temp"]       | 0.0;
-          wxFeels   = doc["main"]["feels_like"] | 0.0;
-          wxHum     = doc["main"]["humidity"]   | 0.0;
-          wxPress   = doc["main"]["pressure"]   | 0.0;
-          wxWindSpd = (doc["wind"]["speed"] | 0.0) * 3.6f;   // m/s -> km/h
-          wxDesc    = String((const char*)(doc["weather"][0]["description"] | ""));
-          wxCat     = wxCatFromMain(String((const char*)(doc["weather"][0]["main"] | "")));
-          wxHaveData = true; wxUpdated = millis();
-          ok = true;
+  WiFiClientSecure client; client.setInsecure();
+  HTTPClient http;
+  char url[520];
+  snprintf(url, sizeof(url),
+    "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f"
+    "&current=temperature_2m,apparent_temperature,relative_humidity_2m,pressure_msl,wind_speed_10m,wind_direction_10m,weather_code,is_day"
+    "&hourly=temperature_2m,precipitation_probability,weather_code&forecast_hours=%d"
+    "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,sunrise,sunset&forecast_days=%d"
+    "&timezone=auto&timeformat=unixtime", lat, lon, WX_HN + 1, WX_DN);
+  if (http.begin(client, url)){
+    http.setTimeout(10000);
+    if (http.GET() == 200){
+      JsonDocument doc;
+      String body = http.getString();   // piccola (~3 KB): la leggo tutta, cosi' va bene anche col chunked
+      if (!deserializeJson(doc, body)){
+        JsonObject cur = doc["current"];
+        wxTemp = cur["temperature_2m"] | 0.0; wxFeels = cur["apparent_temperature"] | 0.0;
+        wxHum = cur["relative_humidity_2m"] | 0.0; wxPress = cur["pressure_msl"] | 0.0;
+        wxWindSpd = cur["wind_speed_10m"] | 0.0; wxWindDir = cur["wind_direction_10m"] | -1.0;
+        wxCode = cur["weather_code"] | -1; wxIsDay = (cur["is_day"] | 1) == 1;
+        wxCat = wmoCat(wxCode); wxDesc = wmoDesc(wxCode);
+        JsonObject h = doc["hourly"]; JsonArray ht = h["time"];
+        uint32_t now = time(nullptr); wxHCount = 0;
+        for (size_t i = 0; i < ht.size() && wxHCount < WX_HN; i++){
+          uint32_t tt = ht[i]; if (tt + 3600 <= now) continue;   // salto l'ora gia' passata
+          wxHTime[wxHCount] = tt; wxHTemp[wxHCount] = h["temperature_2m"][i] | 0.0;
+          wxHRain[wxHCount] = h["precipitation_probability"][i] | 0; wxHCode[wxHCount] = h["weather_code"][i] | 0;
+          wxHCount++;
         }
-      }
-      http.end();
-    }
-  }
-
-  // --- previsioni prossime ore (step 3h, "cnt" limita la risposta lato server) ---
-  if (ok){
-    wxState = "previsioni..."; render();
-    HTTPClient http2;
-    char url2[220];
-    snprintf(url2, sizeof(url2),
-      "https://api.openweathermap.org/data/2.5/forecast?lat=%.6f&lon=%.6f&appid=%s&units=metric&lang=it&cnt=%d",
-      lat, lon, gOwmKey.c_str(), WX_FC_N);
-    if (http2.begin(client, url2)){
-      int code2 = http2.GET();
-      if (code2 == 200){
-        String payload2 = http2.getString();
-        JsonDocument doc2;
-        if (!deserializeJson(doc2, payload2)){
-          JsonArray list = doc2["list"].as<JsonArray>();
-          wxFcCount = 0;
-          for (JsonObject e : list){
-            if (wxFcCount >= WX_FC_N) break;
-            wxFcTime[wxFcCount] = e["dt"] | 0;
-            wxFcTemp[wxFcCount] = e["main"]["temp"] | 0.0;
-            wxFcCat[wxFcCount]  = wxCatFromMain(String((const char*)(e["weather"][0]["main"] | "")));
-            wxFcCount++;
-          }
+        JsonObject d = doc["daily"]; JsonArray dt = d["time"]; wxDCount = 0;
+        for (size_t i = 0; i < dt.size() && wxDCount < WX_DN; i++, wxDCount++){
+          wxDTime[i] = dt[i]; wxDCode[i] = d["weather_code"][i] | 0;
+          wxDMax[i] = d["temperature_2m_max"][i] | 0.0; wxDMin[i] = d["temperature_2m_min"][i] | 0.0;
+          wxDRain[i] = d["precipitation_probability_max"][i] | 0;
         }
+        wxSunrise = d["sunrise"][0] | 0; wxSunset = d["sunset"][0] | 0;
+        wxHaveData = true; wxUpdated = millis(); wxUpdatedAt = time(nullptr); wxSource = "Nesso";
+        ok = true;
       }
-      http2.end();
     }
+    http.end();
   }
-
-  wxState = ok ? "aggiornato!" : "errore richiesta";
+  wxState = ok ? "aggiornato" : "errore Open-Meteo";
   WiFi.disconnect(true); WiFi.mode(WIFI_OFF);
   wxBusy = false;
   return ok;
@@ -1148,7 +1174,8 @@ uint32_t mLastUpdate = 0;
 const float ACC_FILTER    = 0.35f;   // filtro passa-basso leggero (solo rumore: essendo assoluto non serve stabilizzare la deriva)
 const float MOUSE_DEAD    = 0.025f;  // g, zona morta al centro
 const float MOUSE_MAXTILT = 0.22f;   // g, tilt per la velocita' massima: basta poca inclinazione
-const float MOUSE_SENS    = 500.0f;  // px/s alla massima inclinazione
+float mouseSens = 500.0f;            // px/s alla massima inclinazione (sensibilita' scelta nella pagina)
+uint8_t mBtns = 0;                   // tasti del mouse tenuti premuti (KEY2 = sinistro, per trascinare)
 const uint32_t MOUSE_UPDATE_MS = 12; // ~80 Hz, come un mouse USB tipico
 
 void mouseInit(){
@@ -1234,7 +1261,7 @@ void mouseUpdate(){
     // direzione dalla proiezione, velocita' dalla distanza dal centro (curva
     // quadratica: fine vicino al centro, veloce vicino al bordo)
     float norm  = constrain((dist-MOUSE_DEAD) / (MOUSE_MAXTILT-MOUSE_DEAD), 0.0f, 1.0f);
-    float speed = norm*norm * MOUSE_SENS;
+    float speed = norm*norm * mouseSens;
     float ux = sAX/dist, uy = sAY/dist;
     mAccX +=  ux*speed*dt;
     mAccY += -uy*speed*dt;
@@ -1242,7 +1269,7 @@ void mouseUpdate(){
   int mx = (int)mAccX, my = (int)mAccY;
   mAccX -= mx; mAccY -= my;
   mx = constrain(mx, -100, 100); my = constrain(my, -100, 100);
-  if (mx != 0 || my != 0) mouseSend(0, mx, my, 0);
+  if (mx != 0 || my != 0) mouseSend(mBtns, mx, my, 0);
 }
 void mouseClick(){
   if (!mouseInited || !bleConnected) return;
@@ -1292,11 +1319,6 @@ const uint32_t SCR_TIMEOUTS[] = {0, 15000, 30000, 60000, 120000, 300000};
 const char*    SCR_TLABEL[]   = {"Off", "15 s", "30 s", "1 m", "2 m", "5 m"};
 const int NUM_SCR = 6; int scrIdx = 3;          // default: schermo off dopo 1 min
 bool screenOn = true; uint32_t lastActivity = 0;
-// torcia: il backlight non si dima, quindi l'intensita' e' resa con la tonalita'
-// del riempimento (piu' chiaro = passa piu' luce attraverso l'LCD).
-const uint16_t TORCH_SHADE[] = {0x4208, 0x8410, 0xC618, 0xFFFF};
-const char*    TORCH_LBL[]   = {"25%", "50%", "75%", "MAX"};
-const int TORCH_N = 4; int torchLevel = 3;
 bool cronoRun = false; uint32_t cronoStart = 0, cronoAcc = 0;
 // gioco biglia (inclinazione tramite BMI270)
 float ballX=0, ballY=0, ballVX=0, ballVY=0;
@@ -1350,17 +1372,8 @@ void drawSeg(int x0,int y0,int x1,int y1,uint16_t c,int r){
 }
 
 // ----- pulsanti delle pagine -----
-// IR: il cerchio "power" e' disegnato a mano al centro
-const int IR_CX = W/2, IR_CY = BAR_H+70, IR_CR = 40;
 // SETUP pagina 1 (orologio)
-TBtn setHm = {8,  86, 26, 26, "H-", TFT_NAVY};
-TBtn setHp = {38, 86, 26, 26, "H+", TFT_NAVY};
-TBtn setMm = {72, 86, 26, 26, "M-", TFT_NAVY};
-TBtn setMp = {102,86, 26, 26, "M+", TFT_NAVY};
-TBtn setNtp= {18, 120, 100, 26, "SYNC NTP", TFT_DARKGREEN};
 // SETUP pagina 3 (risparmio): selettore timeout schermo
-TBtn scrMinus = {8,    96, 34, 30, "-", TFT_NAVY};
-TBtn scrPlus  = {W-42, 96, 34, 30, "+", TFT_NAVY};
 
 // ----- render per pagina -----
 void renderDraw(){   // canvas e' persistente: ridisegno solo barra + tavolozza
@@ -1859,27 +1872,180 @@ void drawPower(int cx,int cy,int r,uint16_t c){
   canvas.fillRect(cx-3,cy-r-1,6,4,TFT_RED);   // notch in alto (anello aperto)
   canvas.fillRect(cx-1,cy-r+1,3,r/2+3,c);     // barra verticale
 }
+// ================= PAGINA IR: TELECOMANDO TV =================
+// KEY2 cambia vista: TELECOMANDO (power, volume, canali, muto, sorgente), NAVIGA
+// (frecce, OK, menu, indietro), NUMERI, MARCA. Codici standard delle marche: alcuni
+// modelli ne usano di diversi. "Tutte" manda solo l'accensione/spegnimento multi-marca.
+enum { IRK_POWER, IRK_VOLUP, IRK_VOLDN, IRK_MUTE, IRK_CHUP, IRK_CHDN, IRK_INPUT,
+       IRK_UP, IRK_DOWN, IRK_LEFT, IRK_RIGHT, IRK_OK, IRK_MENU, IRK_BACK,
+       IRK_N0, IRK_N1, IRK_N2, IRK_N3, IRK_N4, IRK_N5, IRK_N6, IRK_N7, IRK_N8, IRK_N9, IRK_COUNT };
+enum { IRB_SAMSUNG, IRB_LG, IRB_SONY, IRB_PANASONIC, IRB_PHILIPS, IRB_ALL, IRB_COUNT };
+const char* IR_BRAND[] = { "Samsung", "LG", "Sony", "Panasonic", "Philips", "Tutte (solo power)" };
+// 0 = tasto che quella marca non ha. Philips: comando RC6 (indirizzo 0).
+const uint64_t IR_CODES[IRB_COUNT - 1][IRK_COUNT] = {
+  { 0xE0E040BF, 0xE0E0E01F, 0xE0E0D02F, 0xE0E0F00F, 0xE0E048B7, 0xE0E008F7, 0xE0E0807F,     // Samsung
+    0xE0E006F9, 0xE0E08679, 0xE0E0A659, 0xE0E046B9, 0xE0E016E9, 0xE0E058A7, 0xE0E01AE5,
+    0xE0E08877, 0xE0E020DF, 0xE0E0A05F, 0xE0E0609F, 0xE0E010EF, 0xE0E0906F, 0xE0E050AF, 0xE0E030CF, 0xE0E0B04F, 0xE0E0708F },
+  { 0x20DF10EF, 0x20DF40BF, 0x20DFC03F, 0x20DF906F, 0x20DF00FF, 0x20DF807F, 0x20DFD02F,     // LG (NEC)
+    0x20DF02FD, 0x20DF827D, 0x20DFE01F, 0x20DF609F, 0x20DF22DD, 0x20DFC23D, 0x20DF14EB,
+    0x20DF08F7, 0x20DF8877, 0x20DF48B7, 0x20DFC837, 0x20DF28D7, 0x20DFA857, 0x20DF6897, 0x20DFE817, 0x20DF18E7, 0x20DF9867 },
+  { 0xA90, 0x490, 0xC90, 0x290, 0x090, 0x890, 0xA50,                                       // Sony (SIRC 12 bit)
+    0x2F0, 0xAF0, 0x2D0, 0xCD0, 0xA70, 0x070, 0,
+    0x910, 0x010, 0x810, 0x410, 0xC10, 0x210, 0xA10, 0x610, 0xE10, 0x110 },
+  { 0x40040100BCBD, 0x400401000405, 0x400401008485, 0x400401004C4D, 0x400401002C2D, 0x40040100ACAD, 0x40040100A0A1,   // Panasonic
+    0x400401005253, 0x40040100D2D3, 0x400401007273, 0x40040100F2F3, 0x400401009293, 0x400401004A4B, 0x400401002B2A,
+    0x400401009899, 0x400401000809, 0x400401008889, 0x400401004849, 0x40040100C8C9, 0x400401002829, 0x40040100A8A9, 0x400401006869, 0x40040100E8E9, 0x400401001819 },
+  { 0x0C, 0x10, 0x11, 0x0D, 0x20, 0x21, 0x38,                                              // Philips (RC6)
+    0x58, 0x59, 0x5A, 0x5B, 0x5C, 0x54, 0x0A,
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09 },
+};
+enum { IV_MAIN, IV_NAV, IV_NUM, IV_BRAND };
+const int IR_VIEWS = 4;
+const char* IR_VIEW_NAME[] = { "TELECOMANDO", "NAVIGA", "NUMERI", "MARCA TV" };
+int irView = IV_MAIN, irBrand = IRB_SAMSUNG;
+int irLastKey = -1; uint32_t irLastAt = 0;   // tasto appena premuto (si illumina)
+bool rc6Toggle = false;
+Preferences irPrefs;
+void irLoadBrand(){ irPrefs.begin("ir", true); irBrand = constrain(irPrefs.getInt("brand", IRB_SAMSUNG), 0, IRB_COUNT - 1); irPrefs.end(); }
+void irSaveBrand(){ irPrefs.begin("ir", false); irPrefs.putInt("brand", irBrand); irPrefs.end(); }
+
+bool irHasKey(int k){ return irBrand == IRB_ALL ? k == IRK_POWER : (irBrand == IRB_PHILIPS || IR_CODES[irBrand][k] != 0); }
+void irSendKey(int k){
+  irInit();
+  irLastKey = k; irLastAt = millis();
+  if (irBrand == IRB_ALL){ if (k == IRK_POWER){ if (irMode) irTvOn(); else irTvOff(); irMode ^= 1; } return; }
+  uint64_t c = IR_CODES[irBrand][k];
+  if (!c && !(irBrand == IRB_PHILIPS)) { irState = "tasto non disponibile"; irMsg = millis(); return; }
+  switch (irBrand){
+    case IRB_SAMSUNG:   irsend.sendSAMSUNG(c, 32); break;
+    case IRB_LG:        irsend.sendNEC(c, 32); break;
+    case IRB_SONY:      irsend.sendSony(c, 12, 2); break;
+    case IRB_PANASONIC: irsend.sendPanasonic64(c, 48); break;
+    case IRB_PHILIPS: {   // RC6 mode 0: il bit di toggle cambia a ogni pressione nuova
+      uint64_t d = irsend.encodeRC6(0, (uint8_t)c, kRC6Mode0Bits);
+      if (rc6Toggle) d = irsend.toggleRC6(d, kRC6Mode0Bits);
+      irsend.sendRC6(d, kRC6Mode0Bits);
+      break;
+    }
+  }
+  setLed(true);
+}
+
+// ---- pulsanti ----
+const int IY0 = BAR_H + 18;
+IrBtn IR_MAIN[] = {
+  {  6, IY0 + 4,  36, 24, IRK_MUTE,  "MUTO" },
+  { 93, IY0 + 4,  36, 24, IRK_INPUT, "SORG" },
+  {  8, IY0 + 60, 54, 38, IRK_VOLUP, "+" },
+  {  8, IY0 +118, 54, 38, IRK_VOLDN, "-" },
+  { 73, IY0 + 60, 54, 38, IRK_CHUP,  "+" },
+  { 73, IY0 +118, 54, 38, IRK_CHDN,  "-" },
+};
+const int IR_PWR_X = W/2, IR_PWR_Y = IY0 + 24, IR_PWR_R = 20;
+IrBtn IR_NAV[] = {
+  { 47, IY0 + 6,  41, 36, IRK_UP,    "^" },
+  {  4, IY0 + 46, 41, 40, IRK_LEFT,  "<" },
+  { 47, IY0 + 46, 41, 40, IRK_OK,    "OK" },
+  { 90, IY0 + 46, 41, 40, IRK_RIGHT, ">" },
+  { 47, IY0 + 90, 41, 36, IRK_DOWN,  "v" },
+  {  4, IY0 +140, 62, 28, IRK_MENU,  "MENU" },
+  { 69, IY0 +140, 62, 28, IRK_BACK,  "INDIETRO" },
+};
+IrBtn IR_NUM[12];
+void irNumInit(){
+  const char* L[] = { "1","2","3","4","5","6","7","8","9","","0","" };
+  for (int i = 0; i < 12; i++){
+    int r = i / 3, c = i % 3;
+    int key = i < 9 ? IRK_N1 + i : (i == 10 ? IRK_N0 : -1);
+    IR_NUM[i] = { 4 + c * 44, IY0 + 8 + r * 38, 40, 34, key, L[i] };
+  }
+}
+
+void irDrawBtn(const IrBtn& b, bool big){
+  if (b.key < 0) return;
+  bool lit = b.key == irLastKey && millis() - irLastAt < 180;
+  bool ok = irHasKey(b.key);
+  uint16_t bg = lit ? COL_ACCENT : (ok ? COL_PANEL : COL_BG);
+  canvas.fillRoundRect(b.x, b.y, b.w, b.h, 6, bg);
+  canvas.drawRoundRect(b.x, b.y, b.w, b.h, 6, ok ? COL_LINE : 0x2124);
+  canvas.setTextDatum(middle_center);
+  if (big) canvas.setTextFont(&fonts::Font4); else canvas.setTextFont(&fonts::Font0);
+  canvas.setTextColor(lit ? TFT_BLACK : (ok ? TFT_WHITE : COL_LINE), bg);
+  canvas.drawString(b.lbl, b.x + b.w/2, b.y + b.h/2 + (big ? 1 : 0));
+  canvas.setTextFont(&fonts::Font0);
+}
+int irHit(IrBtn* bs, int n, int x, int y){
+  for (int i = 0; i < n; i++) if (bs[i].key >= 0 && x >= bs[i].x && x < bs[i].x + bs[i].w && y >= bs[i].y && y < bs[i].y + bs[i].h) return bs[i].key;
+  return -1;
+}
+
 void renderIr(){
   canvas.fillSprite(COL_BG); statusBar();
   canvas.setTextFont(&fonts::Font0); canvas.setTextDatum(middle_center);
-  // hint sul comando alternativo (KEY2 commuta)
-  canvas.setTextColor(COL_MUTED,COL_BG);
-  canvas.drawString(irMode ? "KEY2 = spegni" : "KEY2 = accendi", W/2, BAR_H+10);
-  // grande pulsante "power": rosso = spegni, verde = accendi
-  uint16_t ring = irMode ? TFT_DARKGREEN : TFT_RED;
-  canvas.fillCircle(IR_CX,IR_CY,IR_CR,ring); canvas.drawCircle(IR_CX,IR_CY,IR_CR,TFT_WHITE);
-  drawPower(IR_CX,IR_CY,22,TFT_WHITE);
-  canvas.setTextColor(TFT_WHITE,COL_BG);  canvas.drawString(irMode?"ACCENDI TV":"SPEGNI TV", IR_CX, IR_CY+IR_CR+14);
-  canvas.setTextColor(COL_MUTED,COL_BG);  canvas.drawString("tocca = invia", IR_CX, IR_CY+IR_CR+28);
-  // marche supportate
-  canvas.setTextColor(COL_MUTED,COL_BG);
-  canvas.drawString("Samsung  LG  Sony", W/2, H-50);
-  canvas.drawString("Panasonic  Hisense", W/2, H-38);
-  // feedback invio
-  canvas.setTextColor(COL_ACCENT,COL_BG); canvas.drawString(irState, W/2, H-18);
+  char t[30]; snprintf(t, sizeof(t), "%s  %d/%d", IR_VIEW_NAME[irView], irView + 1, IR_VIEWS);
+  canvas.setTextColor(COL_ACCENT, COL_BG); canvas.drawString(t, W/2, BAR_H + 8);
+  if (irView == IV_MAIN){
+    bool lit = irLastKey == IRK_POWER && millis() - irLastAt < 180;
+    uint16_t pc = irBrand == IRB_ALL ? (irMode ? TFT_DARKGREEN : TFT_RED) : TFT_RED;
+    canvas.fillCircle(IR_PWR_X, IR_PWR_Y, IR_PWR_R, lit ? COL_ACCENT : pc);
+    canvas.drawCircle(IR_PWR_X, IR_PWR_Y, IR_PWR_R, TFT_WHITE);
+    drawPower(IR_PWR_X, IR_PWR_Y, 11, TFT_WHITE);
+    for (auto& b : IR_MAIN) irDrawBtn(b, b.lbl[0] == '+' || b.lbl[0] == '-');
+    canvas.setTextDatum(middle_center); canvas.setTextColor(COL_MUTED, COL_BG);
+    canvas.drawString("VOL", 35, IY0 + 108); canvas.drawString("CH", 100, IY0 + 108);
+  } else if (irView == IV_NAV){
+    for (auto& b : IR_NAV) irDrawBtn(b, b.lbl[1] == 0 && b.key != IRK_MENU);
+  } else if (irView == IV_NUM){
+    for (auto& b : IR_NUM) irDrawBtn(b, true);
+  } else {
+    for (int i = 0; i < IRB_COUNT; i++){
+      int y = IY0 + 2 + i * 26;
+      bool sel = i == irBrand;
+      canvas.fillRoundRect(4, y, W - 8, 23, 4, sel ? 0x0A69 : COL_PANEL);
+      canvas.setTextDatum(middle_left); canvas.setTextColor(sel ? COL_ACCENT : TFT_WHITE, sel ? 0x0A69 : COL_PANEL);
+      canvas.drawString(IR_BRAND[i], 12, y + 12);
+      if (sel){ canvas.setTextDatum(middle_right); canvas.drawString("*", W - 12, y + 12); }
+    }
+  }
+  canvas.setTextDatum(middle_center);
+  if (irMsg && millis() - irMsg < 1500){ canvas.setTextColor(TFT_YELLOW, COL_BG); canvas.drawString(irState, W/2, H - 26); }
+  else if (irView != IV_BRAND){ canvas.setTextColor(COL_MUTED, COL_BG); canvas.drawString(IR_BRAND[irBrand], W/2, H - 26); }
+  canvas.setTextColor(COL_MUTED, COL_BG);
+  canvas.drawString(irView == IV_BRAND ? "tocca la tua TV" : irView == IV_MAIN ? "tieni premuto VOL/CH" : "KEY2: vista dopo", W/2, H - 12);
   canvas.setTextDatum(top_left);
-  canvas.pushSprite(0,0);
+  canvas.pushSprite(0, 0);
 }
+
+int irKeyAt(int x, int y){
+  if (irView == IV_MAIN){
+    if ((x - IR_PWR_X) * (x - IR_PWR_X) + (y - IR_PWR_Y) * (y - IR_PWR_Y) < (IR_PWR_R + 4) * (IR_PWR_R + 4)) return IRK_POWER;
+    return irHit(IR_MAIN, sizeof(IR_MAIN) / sizeof(IR_MAIN[0]), x, y);
+  }
+  if (irView == IV_NAV) return irHit(IR_NAV, sizeof(IR_NAV) / sizeof(IR_NAV[0]), x, y);
+  if (irView == IV_NUM) return irHit(IR_NUM, 12, x, y);
+  return -1;
+}
+void irTap(int x, int y){
+  if (irView == IV_BRAND){
+    int i = (y - IY0 - 2) / 26;
+    if (y >= IY0 && i >= 0 && i < IRB_COUNT){ irBrand = i; irSaveBrand(); irState = "marca salvata"; irMsg = millis(); }
+    return;
+  }
+  int k = irKeyAt(x, y);
+  if (k < 0) return;
+  rc6Toggle = !rc6Toggle;   // pressione nuova
+  irSendKey(k);
+}
+// tenendo premuto VOL+/- o CH+/- il tasto si ripete (dopo 450 ms, ogni 160 ms)
+void irHold(bool down, int x, int y){
+  static uint32_t since = 0, last = 0; static int key = -1;
+  if (!down || irView != IV_MAIN){ key = -1; return; }
+  int k = irKeyAt(x, y);
+  if (k != IRK_VOLUP && k != IRK_VOLDN && k != IRK_CHUP && k != IRK_CHDN){ key = -1; return; }
+  if (k != key){ key = k; since = last = millis(); return; }   // il primo invio l'ha gia' fatto irTap
+  if (millis() - since > 450 && millis() - last > 160){ last = millis(); irSendKey(k); render(); }
+}
+void irKey2(){ irView = (irView + 1) % IR_VIEWS; }
 // ================= PAGINA LORA: CHAT / NODI / RADIO / RICERCA =================
 enum { LV_CHAT, LV_NODES, LV_RADIO, LV_SCAN };
 const int LORA_VIEWS = 4;
@@ -2101,165 +2267,925 @@ void loraTap(int x, int y){
       return;
   }
 }
-void renderSaver(){
-  // --- SETUP 3/4: RISPARMIO ENERGETICO ---
-  canvas.setTextFont(&fonts::Font0); canvas.setTextDatum(middle_center);
-  canvas.setTextColor(COL_ACCENT,COL_BG); canvas.drawString("RISPARMIO", W/2, BAR_H+8);
-  canvas.setTextColor(TFT_WHITE,COL_BG);  canvas.drawString("SPEGNI SCHERMO DOPO", W/2, BAR_H+30);
-  canvas.setTextFont(&fonts::Font4); canvas.setTextColor(COL_ACCENT,COL_BG);
-  canvas.drawString(SCR_TLABEL[scrIdx], W/2, 111);
-  canvas.setTextFont(&fonts::Font0); canvas.setTextColor(COL_MUTED,COL_BG);
-  canvas.drawString("backlight on/off:", W/2, H-46);
-  canvas.drawString("luminosita' non regolabile", W/2, H-34);
-  canvas.drawString("KEY2 = wifi", W/2, H-14);
-  canvas.setTextDatum(top_left);
-  drawBtn(scrMinus); drawBtn(scrPlus);
-  canvas.pushSprite(0,0);
+// ================= PAGINA SETUP: ORA / BATTERIA / SCHERMO E SUONO / SISTEMA =================
+const char* SETUP_VIEW[] = { "ORA", "BATTERIA", "SCHERMO E SUONO", "SISTEMA" };
+// volume (salvato) e pagina all'accensione
+const uint8_t VOL_V[] = { 0, 60, 150, 255 };
+const char* VOL_N[] = { "muto", "basso", "medio", "alto" };
+int volIdx = 2, startPage = PG_COMP;
+void setupLoadPrefs(){
+  cfgPrefs.begin("cfg", true);
+  volIdx = constrain(cfgPrefs.getInt("vol", 2), 0, 3);
+  startPage = constrain(cfgPrefs.getInt("start", PG_COMP), 0, PG_COUNT - 1);
+  cfgPrefs.end();
+  M5.Speaker.setVolume(VOL_V[volIdx]);
 }
-void renderSetBatt(){
-  // --- SETUP 2/4: BATTERIA ---
-  canvas.setTextFont(&fonts::Font0); canvas.setTextDatum(middle_center);
-  canvas.setTextColor(COL_ACCENT,COL_BG); canvas.drawString("BATTERIA", W/2, BAR_H+8);
-  canvas.setTextDatum(top_left);
-  int mv = M5.Power.getBatteryVoltage();
-  int bx=8,by=BAR_H+22,bw=W-54,bh=22;
-  canvas.drawRoundRect(bx,by,bw,bh,3,TFT_WHITE); canvas.fillRect(bx+bw,by+6,3,bh-12,TFT_WHITE);
-  uint16_t c=gLevel>50?TFT_GREEN:(gLevel>20?TFT_ORANGE:TFT_RED);
-  if(gLevel>=0) canvas.fillRect(bx+2,by+2,constrain(gLevel,0,100)*(bw-4)/100,bh-4,c);
-  canvas.setTextColor(TFT_WHITE,COL_BG); canvas.setCursor(bx+bw+8,by+7); canvas.printf("%d%%", gLevel);
-  canvas.setCursor(8, by+40); canvas.printf("Carica   : %d %%", gLevel);
-  canvas.setCursor(8, by+56); canvas.printf("Tensione : %d mV", mv);
-  canvas.setCursor(8, by+72); canvas.printf("Ricarica : %s", gChg?"SI (USB)":"no");
-  canvas.setCursor(8, by+88); canvas.printf("Stato    : %s", gChg?"in carica":(gLevel<20?"basso":"ok"));
-  canvas.setTextColor(COL_MUTED,COL_BG); canvas.setTextDatum(middle_center);
-  canvas.drawString("KEY2 = risparmio", W/2, H-14);
-  canvas.setTextDatum(top_left);
-  canvas.pushSprite(0,0);
+void setupSaveInt(const char* k, int v){ cfgPrefs.begin("cfg", false); cfgPrefs.putInt(k, v); cfgPrefs.end(); }
+
+// storico della batteria: un campione al minuto, ultime 4 ore
+#define BAT_N 240
+int8_t batHist[BAT_N]; int batN = 0; uint32_t batAt = 0;
+void batteryLog(){
+  if (gLevel < 0 || (batN && millis() - batAt < 60000)) return;
+  batAt = millis();
+  if (batN == BAT_N){ memmove(batHist, batHist + 1, BAT_N - 1); batN--; }
+  batHist[batN++] = gChg ? -gLevel - 1 : gLevel;   // negativo = in carica (per colorare il grafico)
 }
-void renderSetWifi(){
-  // --- SETUP 4/4: WIFI (provisioning via BLE) ---
-  canvas.setTextFont(&fonts::Font0); canvas.setTextDatum(middle_center);
-  canvas.setTextColor(COL_ACCENT,COL_BG); canvas.drawString("WIFI (via BLE)", W/2, BAR_H+8);
-  canvas.setTextDatum(top_left); canvas.setTextColor(TFT_WHITE,COL_BG);
-  canvas.setCursor(6,BAR_H+26); canvas.print("Rete attuale:");
-  canvas.setTextColor(TFT_CYAN,COL_BG);
-  canvas.setCursor(6,BAR_H+40); canvas.print(gWifiSsid.length()?gWifiSsid:"(nessuna)");
-  canvas.setTextColor(bleConnected?TFT_GREEN:COL_MUTED,COL_BG);
-  canvas.setCursor(6,BAR_H+60); canvas.print(bleConnected?"telefono connesso":"in attesa di connessione BLE");
-  canvas.setTextColor(COL_MUTED,COL_BG);
-  canvas.setCursor(6,BAR_H+80);  canvas.print("Da telefono (nRF Connect /");
-  canvas.setCursor(6,BAR_H+92);  canvas.print("LightBlue): connetti a");
-  canvas.setCursor(6,BAR_H+104); canvas.print("\"Nesso N1\", scrivi SSID e");
-  canvas.setCursor(6,BAR_H+116); canvas.print("poi PASSWORD per salvare.");
-  canvas.setTextColor(COL_MUTED,COL_BG); canvas.setTextDatum(middle_center);
-  canvas.drawString("tocco = dimentica rete", W/2, H-28);
-  canvas.drawString("KEY2 = ora", W/2, H-14);
-  canvas.setTextDatum(top_left);
-  canvas.pushSprite(0,0);
+// minuti rimasti stimati dalla discesa dell'ultima ora (-1 se non si sa)
+int batteryEta(){
+  if (gChg || batN < 20) return -1;
+  int n = min(batN, 60), a = batHist[batN - n], b = batHist[batN - 1];
+  if (a < 0 || b < 0 || a <= b) return -1;          // in carica nel mezzo o non scende
+  float perMin = (a - b) / (float)(n - 1);
+  return (int)(b / perMin);
 }
+
+TBtn stHm  = { 4,   0, 30, 30, "H-", TFT_NAVY };
+TBtn stHp  = { 36,  0, 30, 30, "H+", TFT_NAVY };
+TBtn stMm  = { 69,  0, 30, 30, "M-", TFT_NAVY };
+TBtn stMp  = { 101, 0, 30, 30, "M+", TFT_NAVY };
+TBtn stNtp = { 4,   0, W - 8, 30, "ORA DA INTERNET (NTP)", TFT_DARKGREEN };
+TBtn stForget = { 4, 0, 62, 26, "DIMENTICA", 0x4208 };
+TBtn stReboot = { 69, 0, 62, 26, "RIAVVIA", 0x8000 };
+uint32_t stArmAt = 0; int stArm = 0;   // doppio tocco per DIMENTICA (1) e RIAVVIA (2)
+
+void renderSetTime(int y0){
+  struct tm ti; bool ok = getLocalTime(&ti, 5);
+  canvas.setTextDatum(middle_center);
+  canvas.setTextFont(&fonts::Font7); canvas.setTextSize(0.78f); canvas.setTextColor(TFT_WHITE, COL_BG);
+  char b[16]; if (ok) strftime(b, sizeof(b), "%H:%M", &ti); else strcpy(b, "--:--");
+  canvas.drawString(b, W/2, y0 + 24);
+  canvas.setTextSize(1); canvas.setTextFont(&fonts::Font2);
+  if (ok){ snprintf(b, sizeof(b), ":%02d", ti.tm_sec); canvas.setTextColor(COL_MUTED, COL_BG); canvas.drawString(b, W/2, y0 + 52); }
+  static const char* GG[] = { "domenica", "lunedi'", "martedi'", "mercoledi'", "giovedi'", "venerdi'", "sabato" };
+  if (ok){ char d[32]; snprintf(d, sizeof(d), "%s %d/%d/%d", GG[ti.tm_wday], ti.tm_mday, ti.tm_mon + 1, ti.tm_year + 1900); canvas.setTextColor(COL_ACCENT, COL_BG); canvas.drawString(d, W/2, y0 + 70); }
+  canvas.setTextFont(&fonts::Font0);
+  int y = y0 + 84;
+  TBtn* adj[] = { &stHm, &stHp, &stMm, &stMp }; for (auto* bt : adj){ bt->y = y; drawBtn(*bt); }
+  stNtp.y = y + 36; drawBtnC(stNtp, ntpBusy ? TFT_GREEN : stNtp.col);
+  canvas.setTextDatum(middle_center); canvas.setTextColor(TFT_CYAN, COL_BG); canvas.drawString(ntpState, W/2, y + 76);
+  canvas.setTextColor(COL_MUTED, COL_BG); canvas.drawString("o la sincronizza l'app", W/2, y + 92);
+}
+
+void renderSetBatt(int y0){
+  uint16_t c = gLevel > 50 ? TFT_GREEN : (gLevel > 20 ? TFT_ORANGE : TFT_RED);
+  canvas.setTextDatum(middle_center);
+  canvas.setTextFont(&fonts::Font7); canvas.setTextSize(0.7f); canvas.setTextColor(c, COL_BG);
+  canvas.drawString(gLevel >= 0 ? String(gLevel).c_str() : "--", W/2 - 8, y0 + 22);
+  canvas.setTextSize(1); canvas.setTextFont(&fonts::Font4); canvas.drawString("%", W/2 + 38, y0 + 26);
+  canvas.setTextFont(&fonts::Font0);
+  int y = y0 + 48; char b[24];
+  snprintf(b, sizeof(b), "%.2f V", M5.Power.getBatteryVoltage() / 1000.0f); wifiRow(y, "tensione", b, TFT_WHITE); y += 12;
+  wifiRow(y, "stato", gChg ? "in carica (USB)" : (gLevel < 20 ? "batteria bassa" : "a batteria"), gChg ? TFT_YELLOW : TFT_WHITE); y += 12;
+  int eta = batteryEta();
+  if (eta >= 0){ snprintf(b, sizeof(b), "circa %dh %02dm", eta / 60, eta % 60); wifiRow(y, "autonomia", b, TFT_WHITE); }
+  else wifiRow(y, "autonomia", gChg ? "-" : "calcolo...", COL_MUTED);
+  y += 16;
+  // grafico delle ultime 4 ore
+  const int gx = 6, gw = W - 12, gh = 70;
+  canvas.drawRect(gx, y, gw, gh, COL_LINE);
+  for (int p = 25; p < 100; p += 25){ int yy = y + gh - p * gh / 100; canvas.drawFastHLine(gx + 1, yy, gw - 2, 0x2124); }
+  for (int i = 0; i < batN; i++){
+    int v = batHist[i] < 0 ? -batHist[i] - 1 : batHist[i];
+    int x = gx + gw - 1 - (batN - 1 - i) * (gw - 2) / (BAT_N - 1);
+    int h = v * (gh - 2) / 100;
+    canvas.drawFastVLine(x, y + gh - 1 - h, h, batHist[i] < 0 ? TFT_YELLOW : (v > 50 ? TFT_GREEN : v > 20 ? TFT_ORANGE : TFT_RED));
+  }
+  canvas.setTextDatum(top_left); canvas.setTextColor(COL_MUTED, COL_BG);
+  canvas.drawString("-4h", gx, y + gh + 3);
+  canvas.setTextDatum(top_right); canvas.drawString(batN ? "ora" : "raccolgo dati...", gx + gw, y + gh + 3);
+  canvas.setTextDatum(top_left);
+}
+
+void renderSetScreen(int y0){
+  canvas.setTextDatum(middle_left); canvas.setTextColor(COL_MUTED, COL_BG);
+  canvas.drawString("spegni schermo dopo", 6, y0 + 4);
+  for (int i = 0; i < NUM_SCR; i++){
+    TBtn b = { 4 + (i % 3) * 44, y0 + 12 + (i / 3) * 28, 40, 24, SCR_TLABEL[i], i == scrIdx ? (uint16_t)0x0A69 : (uint16_t)COL_PANEL };
+    drawBtn(b);
+  }
+  int y = y0 + 76;
+  canvas.setTextDatum(middle_left); canvas.setTextColor(COL_MUTED, COL_BG); canvas.drawString("volume", 6, y);
+  for (int i = 0; i < 4; i++){
+    TBtn b = { 4 + i * 33, y + 8, 30, 24, VOL_N[i], i == volIdx ? (uint16_t)0x0A69 : (uint16_t)COL_PANEL };
+    drawBtn(b);
+  }
+  y += 48;
+  canvas.setTextDatum(middle_left); canvas.setTextColor(COL_MUTED, COL_BG); canvas.drawString("all'accensione apri", 6, y);
+  canvas.fillRoundRect(4, y + 8, W - 8, 28, 5, COL_PANEL);
+  canvas.setTextDatum(middle_center); canvas.setTextColor(TFT_WHITE, COL_PANEL);
+  canvas.drawString("<", 14, y + 22); canvas.drawString(">", W - 14, y + 22);
+  canvas.setTextColor(COL_ACCENT, COL_PANEL); canvas.drawString(TITLE[startPage], W/2, y + 22);
+  canvas.setTextColor(COL_MUTED, COL_BG);
+  canvas.drawString("luminosita': solo on/off", W/2, y + 48);
+}
+
+void renderSetSys(int y0){
+  int y = y0; char b[32];
+  wifiRow(y, "firmware", FW_VERSION, COL_ACCENT); y += 12;
+  snprintf(b, sizeof(b), "!%08lx", (unsigned long)myNodeId); wifiRow(y, "id Meshtastic", b, TFT_WHITE); y += 12;
+  uint32_t up = millis() / 1000;
+  snprintf(b, sizeof(b), "%lud %02lu:%02lu", (unsigned long)(up / 86400), (unsigned long)(up / 3600 % 24), (unsigned long)(up / 60 % 60)); wifiRow(y, "acceso da", b, TFT_WHITE); y += 12;
+  snprintf(b, sizeof(b), "%lu KB", (unsigned long)(ESP.getFreeHeap() / 1024)); wifiRow(y, "RAM libera", b, TFT_WHITE); y += 12;
+  snprintf(b, sizeof(b), "%d", gBleServer ? gBleServer->getConnectedCount() : 0); wifiRow(y, "collegati BLE", b, TFT_WHITE); y += 12;
+  wifiRow(y, "PC (companion)", companionPcConnected() ? "si'" : "no", companionPcConnected() ? TFT_GREEN : COL_MUTED); y += 12;
+  wifiRow(y, "GPS", gpsModuleConnected() ? (gps.location.isValid() ? "fix" : "senza fix") : "assente", gps.location.isValid() ? TFT_GREEN : COL_MUTED); y += 16;
+  canvas.setTextDatum(top_left); canvas.setTextColor(COL_MUTED, COL_BG); canvas.drawString("rete WiFi salvata", 6, y); y += 11;
+  canvas.setTextColor(gWifiSsid.length() ? TFT_CYAN : COL_MUTED, COL_BG); canvas.drawString(gWifiSsid.length() ? gWifiSsid.substring(0, 21).c_str() : "(nessuna)", 6, y);
+  y += 16;
+  stForget.y = y; stReboot.y = y;
+  bool armF = stArm == 1 && millis() - stArmAt < 2500, armR = stArm == 2 && millis() - stArmAt < 2500;
+  stForget.lbl = armF ? "CONFERMA" : "DIMENTICA"; stReboot.lbl = armR ? "CONFERMA" : "RIAVVIA";
+  drawBtnC(stForget, armF ? TFT_ORANGE : stForget.col); drawBtnC(stReboot, armR ? TFT_RED : stReboot.col);
+  canvas.setTextDatum(middle_center); canvas.setTextColor(COL_MUTED, COL_BG);
+  canvas.drawString("2 tocchi per confermare", W/2, y + 36);
+}
+
 void renderSetup(){
   canvas.fillSprite(COL_BG); statusBar();
-  if(setupMode==1){ renderSetBatt(); return; }
-  if(setupMode==2){ renderSaver();   return; }
-  if(setupMode==3){ renderSetWifi(); return; }
-  // --- SETUP 1/4: ORA ---
-  canvas.setTextDatum(middle_center);
-  canvas.setTextFont(&fonts::Font0); canvas.setTextColor(COL_ACCENT,COL_BG);
-  canvas.drawString("ORA", W/2, BAR_H+8);
-  canvas.setTextFont(&fonts::Font4); canvas.setTextColor(TFT_WHITE,COL_BG);
-  canvas.drawString(clockStr().c_str(), W/2, BAR_H+32);
+  canvas.setTextFont(&fonts::Font0); canvas.setTextDatum(middle_center);
+  char t[32]; snprintf(t, sizeof(t), "%s  %d/4", SETUP_VIEW[setupMode], setupMode + 1);
+  canvas.setTextColor(COL_ACCENT, COL_BG); canvas.drawString(t, W/2, BAR_H + 8);
+  int y0 = BAR_H + 20;
+  switch (setupMode){
+    case 0: renderSetTime(y0); break;
+    case 1: renderSetBatt(y0); break;
+    case 2: renderSetScreen(y0); break;
+    default: renderSetSys(y0); break;
+  }
+  canvas.setTextDatum(middle_center); canvas.setTextColor(COL_MUTED, COL_BG);
+  canvas.drawString("KEY2: vista dopo", W/2, H - 8);
   canvas.setTextDatum(top_left);
-  drawBtn(setHm); drawBtn(setHp); drawBtn(setMm); drawBtn(setMp);
-  drawBtnC(setNtp, ntpBusy ? TFT_GREEN : setNtp.col);   // si schiarisce al tocco di SYNC
-  canvas.setTextFont(&fonts::Font0); canvas.setTextColor(TFT_CYAN,COL_BG);
-  canvas.setCursor(6,152); canvas.print(ntpState);
-  canvas.setTextColor(COL_MUTED,COL_BG); canvas.setTextDatum(middle_center);
-  canvas.drawString("KEY2 = batteria", W/2, H-14);
+  canvas.pushSprite(0, 0);
+}
+
+void setupTap(int x, int y){
+  int y0 = BAR_H + 20;
+  if (setupMode == 0){
+    if (hit(stHm, x, y)) shiftTime(-3600); else if (hit(stHp, x, y)) shiftTime(3600);
+    else if (hit(stMm, x, y)) shiftTime(-60); else if (hit(stMp, x, y)) shiftTime(60);
+    else if (hit(stNtp, x, y)) ntpSyncUI();
+  } else if (setupMode == 2){
+    if (y >= y0 + 8 && y < y0 + 66){   // griglia del timeout (3 colonne x 2 righe)
+      int r = (y - y0 - 8) / 28, c = constrain(x * 3 / W, 0, 2);
+      scrIdx = constrain(r * 3 + c, 0, NUM_SCR - 1); setupSaveInt("scr", scrIdx); lastActivity = millis();
+    } else if (y >= y0 + 80 && y < y0 + 110){   // volume (4 colonne)
+      volIdx = constrain(x * 4 / W, 0, 3); M5.Speaker.setVolume(VOL_V[volIdx]); setupSaveInt("vol", volIdx);
+      M5.Speaker.tone(2400, 80);
+    } else if (y >= y0 + 128 && y < y0 + 164){  // pagina all'accensione
+      startPage = (startPage + (x < W/2 ? PG_COUNT - 1 : 1)) % PG_COUNT; setupSaveInt("start", startPage);
+    }
+  } else if (setupMode == 3){
+    bool f = hit(stForget, x, y), r = hit(stReboot, x, y);
+    int which = f ? 1 : r ? 2 : 0;
+    if (!which) return;
+    if (stArm == which && millis() - stArmAt < 2500){
+      stArm = 0;
+      if (which == 1){ wifiCredsForget(); }
+      else { canvas.fillSprite(TFT_BLACK); canvas.pushSprite(0, 0); delay(100); ESP.restart(); }
+    } else { stArm = which; stArmAt = millis(); }
+  }
+}
+
+// ================= PAGINA TORCIA: BIANCA / COLORE RGB / EFFETTI =================
+// Il backlight del Nesso e' solo acceso/spento: luminosita' e colore li fa il riempimento.
+enum { TM_WHITE, TM_COLOR, TM_FX };
+const char* TORCH_MODE[] = { "BIANCA", "COLORE", "EFFETTI" };
+int torchMode = TM_WHITE;
+// bianca
+const char* TW_NAME[] = { "fredda", "neutra", "calda" };
+const uint8_t TW_RGB[3][3] = { {255,255,255}, {255,236,210}, {255,190,120} };
+const char* TL_NAME[] = { "25%", "50%", "75%", "100%" };
+const float TL_K[] = { 0.25f, 0.5f, 0.75f, 1.0f };
+int torchTemp = 0, torchLevel = 3;
+// colore (HSV, salvato)
+float tHue = 0, tSat = 1, tVal = 1;
+bool torchPicker = false; uint32_t torchPickAt = 0;
+int torchDrag = -1;              // slider trascinato: 0 tinta, 1 saturazione, 2 luminosita'
+bool torchWaitUp = false;        // il tocco che apre il selettore non deve spostare uno slider
+// effetti
+enum { FX_RAINBOW, FX_BREATH, FX_CANDLE, FX_SIREN, FX_STROBE, FX_SOS, FX_COUNT };
+const char* FX_NAME[] = { "arcobaleno", "respiro", "candela", "sirena", "stroboscopio", "SOS" };
+int torchFx = FX_RAINBOW;
+const char* torchNote = ""; uint32_t torchNoteAt = 0;   // scritta che sparisce dopo 1,5 s
+Preferences torchPrefs;
+
+void torchLoad(){
+  torchPrefs.begin("torch", true);
+  torchMode = constrain(torchPrefs.getInt("mode", TM_WHITE), 0, 2);
+  torchTemp = constrain(torchPrefs.getInt("temp", 0), 0, 2); torchLevel = constrain(torchPrefs.getInt("lvl", 3), 0, 3);
+  tHue = torchPrefs.getFloat("h", 0); tSat = torchPrefs.getFloat("s", 1); tVal = torchPrefs.getFloat("v", 1);
+  torchFx = constrain(torchPrefs.getInt("fx", 0), 0, FX_COUNT - 1);
+  torchPrefs.end();
+}
+void torchSave(){
+  torchPrefs.begin("torch", false);
+  torchPrefs.putInt("mode", torchMode); torchPrefs.putInt("temp", torchTemp); torchPrefs.putInt("lvl", torchLevel);
+  torchPrefs.putFloat("h", tHue); torchPrefs.putFloat("s", tSat); torchPrefs.putFloat("v", tVal); torchPrefs.putInt("fx", torchFx);
+  torchPrefs.end();
+}
+void torchSay(const char* s){ torchNote = s; torchNoteAt = millis(); }
+
+uint16_t rgb565(int r, int g, int b){ return ((constrain(r,0,255) & 0xF8) << 8) | ((constrain(g,0,255) & 0xFC) << 3) | (constrain(b,0,255) >> 3); }
+void hsv2rgb(float h, float s, float v, int& r, int& g, int& b){
+  h = fmodf(h, 360); if (h < 0) h += 360;
+  float c = v * s, x = c * (1 - fabsf(fmodf(h / 60, 2) - 1)), m = v - c, rr, gg, bb;
+  if (h < 60){ rr = c; gg = x; bb = 0; } else if (h < 120){ rr = x; gg = c; bb = 0; } else if (h < 180){ rr = 0; gg = c; bb = x; }
+  else if (h < 240){ rr = 0; gg = x; bb = c; } else if (h < 300){ rr = x; gg = 0; bb = c; } else { rr = c; gg = 0; bb = x; }
+  r = (rr + m) * 255; g = (gg + m) * 255; b = (bb + m) * 255;
+}
+uint16_t hsv565(float h, float s, float v){ int r, g, b; hsv2rgb(h, s, v, r, g, b); return rgb565(r, g, b); }
+
+// colori pronti: h, s, v (l'ultimo e' il rosso scuro per la notte, non abbaglia)
+const float SWATCH[8][3] = { {0,1,1}, {28,1,1}, {55,1,1}, {120,1,1}, {185,1,1}, {225,1,1}, {280,1,1}, {0,1,0.3f} };
+const int SW_Y = 34, SW_W = 31, SW_H = 26, SL_X = 8, SL_W = W - 16, SL_H = 22;
+const int SL_Y[3] = { 104, 140, 176 };
+const char* SL_NAME[3] = { "TINTA", "SATURAZIONE", "LUMINOSITA'" };
+TBtn tBtnOk = { 8, H - 30, W - 16, 22, "OK", 0x2A69 };
+
+void torchOverlayText(uint16_t bg){
+  if (!torchNote[0] || millis() - torchNoteAt > 1500) return;
+  int r = ((bg >> 11) & 0x1F) * 8, g = ((bg >> 5) & 0x3F) * 4, b = (bg & 0x1F) * 8;
+  uint16_t fg = (r * 3 + g * 6 + b) / 10 > 120 ? TFT_BLACK : TFT_WHITE;   // scritta leggibile sul colore
+  canvas.setTextDatum(middle_center); canvas.setTextColor(fg);
+  canvas.setTextFont(&fonts::Font0); canvas.drawString(TORCH_MODE[torchMode], W/2, H/2 - 16);
+  canvas.setTextFont(&fonts::Font4); canvas.drawString(torchNote, W/2, H/2 + 8);
+  canvas.setTextFont(&fonts::Font0); canvas.drawString("KEY2 = modo", W/2, H - 14);
   canvas.setTextDatum(top_left);
-  canvas.pushSprite(0,0);
+}
+
+void renderTorchPicker(){
+  uint16_t cur = hsv565(tHue, tSat, tVal);
+  canvas.fillSprite(COL_BG);
+  canvas.fillRoundRect(4, 4, W - 8, 24, 5, cur); canvas.drawRoundRect(4, 4, W - 8, 24, 5, TFT_WHITE);
+  for (int i = 0; i < 8; i++){
+    int x = 4 + (i % 4) * (SW_W + 1), y = SW_Y + (i / 4) * (SW_H + 4);
+    canvas.fillRoundRect(x, y, SW_W - 1, SW_H, 4, hsv565(SWATCH[i][0], SWATCH[i][1], SWATCH[i][2]));
+  }
+  for (int k = 0; k < 3; k++){
+    int y = SL_Y[k];
+    for (int x = 0; x < SL_W; x++){
+      float f = x / (float)(SL_W - 1);
+      uint16_t c = k == 0 ? hsv565(f * 360, 1, 1) : k == 1 ? hsv565(tHue, f, tVal) : hsv565(tHue, tSat, f);
+      canvas.drawFastVLine(SL_X + x, y, SL_H, c);
+    }
+    float v = k == 0 ? tHue / 360 : k == 1 ? tSat : tVal;
+    int mx = SL_X + v * (SL_W - 1);
+    canvas.fillRect(mx - 2, y - 3, 5, SL_H + 6, TFT_WHITE); canvas.drawRect(mx - 2, y - 3, 5, SL_H + 6, TFT_BLACK);
+    canvas.setTextFont(&fonts::Font0); canvas.setTextDatum(bottom_left); canvas.setTextColor(COL_MUTED, COL_BG);
+    canvas.drawString(SL_NAME[k], SL_X, y - 4);
+  }
+  drawBtn(tBtnOk);
+  canvas.setTextDatum(top_left);
 }
 
 void renderTorch(){
-  uint16_t fill = TORCH_SHADE[torchLevel];
-  canvas.fillSprite(fill);
-  // testo leggibile: scuro sui toni chiari, chiaro sui toni scuri
-  uint16_t txt = (torchLevel>=2) ? TFT_BLACK : TFT_WHITE;
-  canvas.setTextFont(&fonts::Font0); canvas.setTextDatum(middle_center);
-  canvas.setTextColor(txt,fill); canvas.drawString("TORCIA", W/2, H/2-12);
-  canvas.setTextFont(&fonts::Font4); canvas.drawString(TORCH_LBL[torchLevel], W/2, H/2+14);
-  canvas.setTextFont(&fonts::Font0); canvas.drawString("KEY2 = intensita", W/2, H-16);
-  canvas.setTextDatum(top_left);
-  canvas.pushSprite(0,0);
+  uint32_t t = millis();
+  uint16_t bg = TFT_BLACK;
+  if (torchMode == TM_WHITE){
+    const uint8_t* c = TW_RGB[torchTemp]; float k = TL_K[torchLevel];
+    bg = rgb565(c[0] * k, c[1] * k, c[2] * k);
+    canvas.fillSprite(bg);
+  } else if (torchMode == TM_COLOR){
+    if (torchPicker){ renderTorchPicker(); canvas.pushSprite(0, 0); return; }
+    bg = hsv565(tHue, tSat, tVal); canvas.fillSprite(bg);
+  } else {
+    switch (torchFx){
+      case FX_RAINBOW: bg = hsv565((t / 15) % 360, 1, 1); canvas.fillSprite(bg); break;
+      case FX_BREATH: {
+        float k = 0.12f + 0.88f * (0.5f + 0.5f * sinf(t * 2 * PI / 3500.0f));
+        bg = hsv565(tHue, tSat, tVal * k); canvas.fillSprite(bg); break;
+      }
+      case FX_CANDLE: {   // fiamma: rumore smussato su un arancio caldo
+        static float fl = 0.8f; fl = fl * 0.7f + (0.55f + (esp_random() % 1000) / 2200.0f) * 0.3f;
+        bg = rgb565(255 * fl, 120 * fl, 25 * fl); canvas.fillSprite(bg); break;
+      }
+      case FX_SIREN: {
+        bool a = (t / 300) % 2;
+        canvas.fillRect(0, 0, W, H / 2, a ? TFT_RED : TFT_BLUE); canvas.fillRect(0, H / 2, W, H - H / 2, a ? TFT_BLUE : TFT_RED);
+        bg = TFT_RED; break;
+      }
+      case FX_STROBE: bg = (t % 250) < 60 ? TFT_WHITE : TFT_BLACK; canvas.fillSprite(bg); break;   // 4 lampi al secondo
+      case FX_SOS: {   // ... --- ...  (punto 200 ms, linea 600 ms, pausa 1,4 s)
+        static const uint8_t pat[] = {1,0,1,0,1,0,0,0, 1,1,1,0,1,1,1,0,1,1,1,0,0,0, 1,0,1,0,1,0,0,0,0,0,0,0};
+        int n = sizeof(pat); bg = pat[(t / 200) % n] ? TFT_WHITE : TFT_BLACK; canvas.fillSprite(bg); break;
+      }
+    }
+  }
+  torchOverlayText(bg);
+  canvas.pushSprite(0, 0);
 }
+
+void torchKey2(){
+  torchMode = (torchMode + 1) % 3; torchPicker = false; torchSave();
+  torchSay(torchMode == TM_WHITE ? TL_NAME[torchLevel] : torchMode == TM_COLOR ? "tocca: scegli" : FX_NAME[torchFx]);
+}
+// tocco (solo alla pressione)
+void torchTap(int x, int y){
+  if (torchMode == TM_WHITE){
+    if (y < H / 2){ torchTemp = (torchTemp + 1) % 3; torchSay(TW_NAME[torchTemp]); }
+    else { torchLevel = (torchLevel + 1) % 4; torchSay(TL_NAME[torchLevel]); }
+    torchSave();
+  } else if (torchMode == TM_COLOR){
+    if (!torchPicker){ torchPicker = true; torchPickAt = millis(); torchWaitUp = true; return; }
+    torchPickAt = millis();
+    if (hit(tBtnOk, x, y)){ torchPicker = false; torchSave(); return; }
+    for (int i = 0; i < 8; i++){
+      int sx = 4 + (i % 4) * (SW_W + 1), sy = SW_Y + (i / 4) * (SW_H + 4);
+      if (x >= sx && x < sx + SW_W && y >= sy && y < sy + SW_H){ tHue = SWATCH[i][0]; tSat = SWATCH[i][1]; tVal = SWATCH[i][2]; return; }
+    }
+  } else { torchFx = (torchFx + 1) % FX_COUNT; torchSay(FX_NAME[torchFx]); torchSave(); }
+}
+// trascinamento sugli slider (colore) e chiusura automatica del selettore
+void torchTouch(bool down, int x, int y){
+  if (torchMode != TM_COLOR || !torchPicker) return;
+  if (!down) torchWaitUp = false;
+  if (torchWaitUp) return;
+  if (!down){
+    if (torchDrag >= 0){ torchDrag = -1; torchSave(); }
+    if (millis() - torchPickAt > 8000){ torchPicker = false; torchSave(); }   // 8 s senza tocchi: torna alla luce
+    return;
+  }
+  torchPickAt = millis();
+  if (torchDrag < 0) for (int k = 0; k < 3; k++) if (y >= SL_Y[k] - 8 && y < SL_Y[k] + SL_H + 8) torchDrag = k;
+  if (torchDrag < 0) return;
+  float f = constrain((x - SL_X) / (float)(SL_W - 1), 0.0f, 1.0f);
+  if (torchDrag == 0) tHue = f * 360; else if (torchDrag == 1) tSat = f; else tVal = max(f, 0.05f);
+}
+// ================= PAGINA CRONO: CRONOMETRO / TIMER / POMODORO =================
+// KEY2 cambia vista, i comandi sono i due pulsanti in basso. Timer e pomodoro
+// contano anche sulle altre pagine: allo scadere il Nesso accende lo schermo,
+// torna qui e suona finche' non premi qualcosa.
+enum { CV_SW, CV_TIMER, CV_POMO };
+const char* CRONO_VIEW[] = { "CRONOMETRO", "TIMER", "POMODORO" };
+int cronoView = CV_SW;
+TBtn cBtnL = { 4,  H - 42, 62, 38, "", 0x2A69 };   // grandi: tutta la striscia in basso e' cliccabile
+TBtn cBtnR = { 69, H - 42, 62, 38, "", 0x4208 };
+const int CRONO_BTN_Y = H - 52;                   // sotto questa riga: meta' sinistra / destra
+
+// --- cronometro con giri ---
+#define MAX_LAPS 30
+uint32_t laps[MAX_LAPS]; int lapN = 0; uint32_t lapMark = 0;   // lapMark = tempo totale all'ultimo giro
+uint32_t swElapsed(){ return cronoAcc + (cronoRun ? millis() - cronoStart : 0); }
+
+// --- timer ---
+uint32_t tmSet = 5 * 60000UL;          // durata impostata
+uint32_t tmLeftAcc = 5 * 60000UL;      // rimanente quando e' in pausa
+uint32_t tmStartAt = 0; bool tmRun = false;
+uint32_t timerLeft(){ if (!tmRun) return tmLeftAcc; uint32_t e = millis() - tmStartAt; return e >= tmLeftAcc ? 0 : tmLeftAcc - e; }
+const uint16_t TM_PRESETS[] = { 1, 3, 5, 10, 15, 30 };
+
+// --- pomodoro ---
+enum { PH_WORK, PH_SHORT, PH_LONG };
+const char* PH_NAME[] = { "LAVORO", "PAUSA", "PAUSA LUNGA" };
+const uint32_t PH_MS[] = { 25 * 60000UL, 5 * 60000UL, 15 * 60000UL };
+int pomPhase = PH_WORK, pomDone = 0;   // pomodori di lavoro completati
+uint32_t pomLeftAcc = 25 * 60000UL, pomStartAt = 0; bool pomRun = false;
+uint32_t pomLeft(){ if (!pomRun) return pomLeftAcc; uint32_t e = millis() - pomStartAt; return e >= pomLeftAcc ? 0 : pomLeftAcc - e; }
+
+// --- sveglia ---
+bool alarmOn = false; uint32_t alarmAt = 0; const char* alarmMsg = "";
+void alarmStart(const char* msg, int view){
+  alarmOn = true; alarmAt = millis(); alarmMsg = msg;
+  wakeScreen(); lastActivity = millis();
+  if (page != PG_CRONO){ page = PG_CRONO; onEnter(); }
+  cronoView = view;
+}
+void alarmStop(){ alarmOn = false; M5.Speaker.stop(); }
+
+// chiamata dal loop su qualsiasi pagina
+void cronoPoll(){
+  if (tmRun && timerLeft() == 0){ tmRun = false; tmLeftAcc = tmSet; alarmStart("TEMPO SCADUTO!", CV_TIMER); }
+  if (pomRun && pomLeft() == 0){
+    if (pomPhase == PH_WORK){ pomDone++; pomPhase = (pomDone % 4 == 0) ? PH_LONG : PH_SHORT; }
+    else pomPhase = PH_WORK;
+    pomLeftAcc = PH_MS[pomPhase]; pomStartAt = millis();   // la fase dopo parte da sola
+    alarmStart(pomPhase == PH_WORK ? "SI TORNA AL LAVORO" : "PAUSA!", CV_POMO);
+  }
+  if (alarmOn){
+    uint32_t e = millis() - alarmAt;
+    if (e > 30000){ alarmStop(); return; }                  // dopo 30 s smette da sola
+    static uint32_t lastBeep = 0;
+    if (millis() - lastBeep > 700){ lastBeep = millis(); M5.Speaker.tone((e / 700) % 2 ? 2400 : 3000, 250); }
+  }
+}
+
+String fmtMs(uint32_t ms, bool tenths){   // h:mm:ss / mm:ss (+ .d)
+  uint32_t s = ms / 1000, h = s / 3600, m = (s / 60) % 60; s %= 60;
+  char b[16];
+  if (h) snprintf(b, sizeof(b), "%lu:%02lu:%02lu", (unsigned long)h, (unsigned long)m, (unsigned long)s);
+  else snprintf(b, sizeof(b), "%02lu:%02lu", (unsigned long)m, (unsigned long)s);
+  String r = b;
+  if (tenths) r += "." + String((ms / 100) % 10);
+  return r;
+}
+void cronoBig(uint32_t ms, int y, uint16_t col){
+  uint32_t s = ms / 1000; char b[12];
+  canvas.setTextDatum(middle_center); canvas.setTextColor(col, COL_BG);
+  if (s >= 3600){ snprintf(b, sizeof(b), "%lu:%02lu", (unsigned long)(s / 3600), (unsigned long)((s / 60) % 60)); }
+  else snprintf(b, sizeof(b), "%02lu:%02lu", (unsigned long)(s / 60), (unsigned long)(s % 60));
+  canvas.setTextFont(&fonts::Font7); canvas.setTextSize(0.78f);
+  canvas.drawString(b, W/2, y);
+  canvas.setTextSize(1); canvas.setTextFont(&fonts::Font0);
+}
+void cronoBtn(TBtn& b, const char* lbl, uint16_t col){ b.lbl = lbl; drawBtnC(b, col); }
+
+void renderCronoSw(int y0){
+  uint32_t e = swElapsed();
+  cronoBig(e, y0 + 26, cronoRun ? TFT_GREEN : TFT_WHITE);
+  canvas.setTextFont(&fonts::Font4); canvas.setTextColor(cronoRun ? TFT_GREEN : COL_MUTED, COL_BG);
+  char c[6]; snprintf(c, sizeof(c), ".%02lu", (unsigned long)((e / 10) % 100));
+  canvas.drawString(c, W/2, y0 + 58); canvas.setTextFont(&fonts::Font0);
+  if (lapN){
+    int best = 0, worst = 0;
+    for (int i = 1; i < lapN; i++){ if (laps[i] < laps[best]) best = i; if (laps[i] > laps[worst]) worst = i; }
+    int y = y0 + 74;
+    uint32_t cur = e - lapMark;   // giro in corso
+    canvas.setTextDatum(top_left);  canvas.setTextColor(COL_ACCENT, COL_BG); canvas.drawString(("giro " + String(lapN + 1)).c_str(), 8, y);
+    canvas.setTextDatum(top_right); canvas.drawString(fmtMs(cur, true).c_str(), W - 8, y); y += 12;
+    for (int i = lapN - 1; i >= 0 && y < H - 50; i--, y += 11){
+      uint16_t col = lapN > 1 && i == best ? TFT_GREEN : lapN > 1 && i == worst ? TFT_RED : TFT_WHITE;
+      canvas.setTextDatum(top_left);  canvas.setTextColor(COL_MUTED, COL_BG); canvas.drawString(("giro " + String(i + 1)).c_str(), 8, y);
+      canvas.setTextDatum(top_right); canvas.setTextColor(col, COL_BG);    canvas.drawString(fmtMs(laps[i], true).c_str(), W - 8, y);
+    }
+  } else if (!cronoRun && e == 0){
+    canvas.setTextDatum(middle_center); canvas.setTextColor(COL_MUTED, COL_BG);
+    canvas.drawString("GIRO segna i tempi", W/2, y0 + 100); canvas.drawString("parziali (max 30)", W/2, y0 + 112);
+  }
+  cronoBtn(cBtnL, cronoRun ? "PAUSA" : (e ? "RIPRENDI" : "AVVIA"), cronoRun ? 0x8200 : 0x0400);
+  cronoBtn(cBtnR, cronoRun ? "GIRO" : "AZZERA", 0x4208);
+}
+
+TBtn tmMinM = { 4,  0, 30, 28, "-1m",  0x4208 };
+TBtn tmMinS = { 36, 0, 30, 28, "-10s", 0x4208 };
+TBtn tmPlsS = { 69, 0, 30, 28, "+10s", 0x4208 };
+TBtn tmPlsM = { 101,0, 30, 28, "+1m",  0x4208 };
+void renderCronoTimer(int y0){
+  uint32_t left = timerLeft();
+  bool started = tmRun || tmLeftAcc != tmSet;
+  cronoBig(left, y0 + 26, tmRun ? (left < 10000 ? TFT_ORANGE : TFT_GREEN) : TFT_WHITE);
+  if (started){
+    float f = tmSet ? 1.0f - left / (float)tmSet : 0;
+    canvas.drawRoundRect(8, y0 + 54, W - 16, 10, 4, COL_LINE);
+    canvas.fillRoundRect(9, y0 + 55, (W - 18) * f, 8, 3, tmRun ? TFT_GREEN : COL_MUTED);
+    canvas.setTextDatum(middle_center); canvas.setTextColor(COL_MUTED, COL_BG);
+    canvas.drawString(("di " + fmtMs(tmSet, false)).c_str(), W/2, y0 + 74);
+    if (tmRun){
+      time_t end = time(nullptr) + left / 1000; struct tm* t = localtime(&end);
+      char b[24]; snprintf(b, sizeof(b), "suona alle %02d:%02d", t ? t->tm_hour : 0, t ? t->tm_min : 0);
+      canvas.drawString(b, W/2, y0 + 88);
+    }
+  } else {
+    int y = y0 + 50;
+    TBtn* adj[] = { &tmMinM, &tmMinS, &tmPlsS, &tmPlsM };
+    for (auto* b : adj){ b->y = y; drawBtn(*b); }
+    for (int i = 0; i < 6; i++){
+      TBtn p = { 4 + (i % 3) * 44, y + 33 + (i / 3) * 32, 40, 28, "", (uint32_t)TM_PRESETS[i] * 60000UL == tmSet ? (uint16_t)0x0A69 : (uint16_t)COL_PANEL };
+      char l[8]; snprintf(l, sizeof(l), "%u min", TM_PRESETS[i]); p.lbl = l; drawBtn(p);
+    }
+  }
+  cronoBtn(cBtnL, tmRun ? "PAUSA" : (started ? "RIPRENDI" : "AVVIA"), tmRun ? 0x8200 : 0x0400);
+  cronoBtn(cBtnR, "AZZERA", 0x4208);
+}
+
+void renderCronoPomo(int y0){
+  uint16_t pc = pomPhase == PH_WORK ? TFT_RED : TFT_GREEN;
+  canvas.setTextDatum(middle_center); canvas.setTextFont(&fonts::Font2); canvas.setTextColor(pc, COL_BG);
+  canvas.drawString(PH_NAME[pomPhase], W/2, y0 + 4); canvas.setTextFont(&fonts::Font0);
+  uint32_t left = pomLeft();
+  cronoBig(left, y0 + 36, pomRun ? TFT_WHITE : COL_MUTED);
+  float f = 1.0f - left / (float)PH_MS[pomPhase];
+  canvas.drawRoundRect(8, y0 + 62, W - 16, 10, 4, COL_LINE);
+  canvas.fillRoundRect(9, y0 + 63, (W - 18) * f, 8, 3, pc);
+  // pomodori del giro di 4 (uno pieno per ogni lavoro finito)
+  int inSet = pomDone % 4; if (pomPhase == PH_LONG && pomDone > 0 && inSet == 0) inSet = 4;
+  for (int i = 0; i < 4; i++){
+    int cx = 30 + i * 25, cy = y0 + 92;
+    if (i < inSet){ canvas.fillCircle(cx, cy, 8, TFT_RED); canvas.fillTriangle(cx - 4, cy - 9, cx + 4, cy - 9, cx, cy - 5, TFT_GREEN); }
+    else canvas.drawCircle(cx, cy, 8, COL_LINE);
+  }
+  canvas.setTextDatum(middle_center); canvas.setTextColor(COL_MUTED, COL_BG);
+  canvas.drawString(("pomodori fatti: " + String(pomDone)).c_str(), W/2, y0 + 112);
+  canvas.drawString("25 + 5, ogni 4: 15", W/2, y0 + 126);
+  cronoBtn(cBtnL, pomRun ? "PAUSA" : (pomLeftAcc != PH_MS[pomPhase] ? "RIPRENDI" : "AVVIA"), pomRun ? 0x8200 : 0x0400);
+  cronoBtn(cBtnR, "SALTA", 0x4208);
+}
+
 void renderCrono(){
   canvas.fillSprite(COL_BG); statusBar();
-  uint32_t e = cronoAcc + (cronoRun ? millis()-cronoStart : 0);
-  uint32_t m=e/60000, s=(e/1000)%60, t=(e/100)%10;
-  char b[16]; sprintf(b,"%02lu:%02lu.%lu",(unsigned long)m,(unsigned long)s,(unsigned long)t);
-  canvas.setTextDatum(middle_center);
-  canvas.setTextFont(&fonts::Font4); canvas.setTextColor(cronoRun?TFT_GREEN:TFT_WHITE,COL_BG);
-  canvas.drawString(b, W/2, BAR_H+60);
-  canvas.setTextFont(&fonts::Font0); canvas.setTextColor(COL_MUTED,COL_BG);
-  canvas.drawString(cronoRun?"KEY2 = pausa":"KEY2 = avvia", W/2, H-44);
-  canvas.drawString("tocca = azzera", W/2, H-28);
+  int y0 = BAR_H + 18;
+  if (alarmOn){   // schermata della sveglia: lampeggia
+    bool on = (millis() / 350) % 2;
+    canvas.fillRect(0, BAR_H, W, H - BAR_H, on ? TFT_ORANGE : COL_BG);
+    canvas.setTextDatum(middle_center); canvas.setTextFont(&fonts::Font2);
+    canvas.setTextColor(on ? TFT_BLACK : TFT_ORANGE);
+    canvas.drawString(alarmMsg, W/2, H/2 - 10);
+    canvas.setTextFont(&fonts::Font0); canvas.drawString("tocca per fermare", W/2, H/2 + 14);
+    canvas.setTextDatum(top_left); canvas.pushSprite(0, 0); return;
+  }
+  canvas.setTextFont(&fonts::Font0); canvas.setTextDatum(middle_center);
+  char t[30]; snprintf(t, sizeof(t), "%s  %d/3", CRONO_VIEW[cronoView], cronoView + 1);
+  canvas.setTextColor(COL_ACCENT, COL_BG); canvas.drawString(t, W/2, BAR_H + 8);
+  // pallini: cosa sta contando in sottofondo
+  if (cronoRun && cronoView != CV_SW) canvas.fillCircle(6, BAR_H + 8, 3, TFT_GREEN);
+  if (tmRun && cronoView != CV_TIMER) canvas.fillCircle(W - 14, BAR_H + 8, 3, TFT_ORANGE);
+  if (pomRun && cronoView != CV_POMO) canvas.fillCircle(W - 6, BAR_H + 8, 3, TFT_RED);
+  switch (cronoView){
+    case CV_SW:    renderCronoSw(y0);    break;
+    case CV_TIMER: renderCronoTimer(y0); break;
+    case CV_POMO:  renderCronoPomo(y0);  break;
+  }
   canvas.setTextDatum(top_left);
-  canvas.pushSprite(0,0);
+  canvas.pushSprite(0, 0);
 }
-void gameSpawnTarget(){ tgtX = 12 + random(W-24); tgtY = BAR_H+12 + random(H-BAR_H-30); }
-void gameReset(){ randomSeed(micros()); ballX=W/2; ballY=H/2; ballVX=ballVY=0; gScore=0; gameSpawnTarget(); gInit=true; }
+
+void cronoKey2(){ cronoView = (cronoView + 1) % 3; }
+void cronoTap(int x, int y){
+  bool L = y >= CRONO_BTN_Y && x < W/2, R = y >= CRONO_BTN_Y && x >= W/2;
+  if (cronoView == CV_SW){
+    if (L){ if (cronoRun){ cronoAcc += millis() - cronoStart; cronoRun = false; } else { cronoStart = millis(); cronoRun = true; } }
+    else if (R){
+      if (cronoRun){   // giro
+        uint32_t e = swElapsed();
+        if (lapN == MAX_LAPS){ memmove(laps, laps + 1, (MAX_LAPS - 1) * 4); lapN--; }
+        laps[lapN++] = e - lapMark; lapMark = e; M5.Speaker.tone(2600, 30);
+      } else { cronoAcc = 0; lapN = 0; lapMark = 0; }
+    }
+  } else if (cronoView == CV_TIMER){
+    bool started = tmRun || tmLeftAcc != tmSet;
+    if (L){ if (tmRun){ tmLeftAcc = timerLeft(); tmRun = false; } else if (tmLeftAcc > 0){ tmStartAt = millis(); tmRun = true; } }
+    else if (R){ tmRun = false; tmLeftAcc = tmSet; }
+    else if (!started){
+      // zone a griglia senza buchi: riga dei +/- (4 colonne), poi due righe di preset (3 colonne)
+      int ry = tmMinM.y;
+      if (y >= ry - 6 && y < ry + 31){
+        const long D[4] = { -60000, -10000, 10000, 60000 };
+        long v = (long)tmSet + D[constrain(x * 4 / W, 0, 3)];
+        tmSet = constrain(v, 10000L, 24L * 3600000L); tmLeftAcc = tmSet; return;
+      }
+      if (y >= ry + 31 && y < CRONO_BTN_Y){
+        int r = (y - ry - 31) / 32, c = constrain(x * 3 / W, 0, 2);
+        if (r >= 0 && r < 2){ tmSet = TM_PRESETS[r * 3 + c] * 60000UL; tmLeftAcc = tmSet; return; }
+      }
+    }
+  } else {
+    if (L){ if (pomRun){ pomLeftAcc = pomLeft(); pomRun = false; } else { pomStartAt = millis(); pomRun = true; } }
+    else if (R){   // salta alla fase dopo (senza contare il pomodoro)
+      pomPhase = pomPhase == PH_WORK ? ((pomDone + 1) % 4 == 0 ? PH_LONG : PH_SHORT) : PH_WORK;
+      pomLeftAcc = PH_MS[pomPhase]; pomStartAt = millis();
+    }
+  }
+}
+// ================= PAGINA GIOCO: BIGLIA / SERPENTE / RIFLESSI =================
+// KEY2 cambia gioco. Ogni gioco: titolo (con record) -> partita -> fine; tocco = gioca.
+enum { GM_MARBLE, GM_SNAKE, GM_REFLEX, GM_COUNT };
+const char* GAME_NAME[] = { "BIGLIA", "SERPENTE", "RIFLESSI" };
+const char* GAME_HELP[][2] = {
+  { "inclina: prendi le", "stelle, evita i buchi" },
+  { "trascina il dito", "verso dove vuoi andare" },
+  { "tocca i cerchi", "prima che spariscano" },
+};
+enum { GS_TITLE, GS_PLAY, GS_OVER };
+int gameSel = GM_MARBLE, gState = GS_TITLE, gRecord[GM_COUNT] = {0, 0, 0};
+bool gNewRecord = false; uint32_t gOverAt = 0;
+Preferences gamePrefs;
+void gameLoad(){ gamePrefs.begin("game", true); for (int i = 0; i < GM_COUNT; i++){ char k[4] = {'r', (char)('0' + i), 0}; gRecord[i] = gamePrefs.getInt(k, 0); } gamePrefs.end(); }
+void gameOver(){
+  gState = GS_OVER; gOverAt = millis(); gNewRecord = gScore > gRecord[gameSel];
+  if (gNewRecord){ gRecord[gameSel] = gScore; gamePrefs.begin("game", false); char k[4] = {'r', (char)('0' + gameSel), 0}; gamePrefs.putInt(k, gScore); gamePrefs.end(); }
+  M5.Speaker.tone(gNewRecord ? 2800 : 600, gNewRecord ? 300 : 400);
+}
+const int GTOP = BAR_H + 14;   // sotto la barra e la riga del punteggio
+
+// ---------------- BIGLIA ----------------
+#define MAX_HOLES 8
+int holeX[MAX_HOLES], holeY[MAX_HOLES], holeN = 0;
+int bonusX = 0, bonusY = 0; uint32_t bonusUntil = 0;
+uint32_t mbEnd = 0;
+bool mbFree(int x, int y, int d){   // punto lontano da buchi e biglia
+  for (int i = 0; i < holeN; i++){ int dx = x - holeX[i], dy = y - holeY[i]; if (dx*dx + dy*dy < d*d) return false; }
+  int dx = x - (int)ballX, dy = y - (int)ballY; return dx*dx + dy*dy > d*d;
+}
+void mbSpot(int& x, int& y, int d){ for (int k = 0; k < 40; k++){ x = 12 + random(W - 24); y = GTOP + 12 + random(H - GTOP - 24); if (mbFree(x, y, d)) return; } }
+void gameSpawnTarget(){ mbSpot(tgtX, tgtY, 24); }
+void mbStart(){ ballX = W/2; ballY = H/2; ballVX = ballVY = 0; holeN = 0; bonusUntil = 0; gameSpawnTarget(); mbEnd = millis() + 60000; }
+void mbFrame(){
+  float ax = 0, ay = 0, az = 0; M5.Imu.update(); M5.Imu.getAccelData(&ax, &ay, &az);
+  ballVX += ay * 1.4f; ballVY += ax * 1.4f; ballVX *= 0.90f; ballVY *= 0.90f;
+  ballX += ballVX; ballY += ballVY;
+  const int r = 5, top = GTOP + 1, bot = H - 2, lft = 2, rgt = W - 2;
+  if (ballX < lft + r){ ballX = lft + r; ballVX = -ballVX * 0.5f; }
+  if (ballX > rgt - r){ ballX = rgt - r; ballVX = -ballVX * 0.5f; }
+  if (ballY < top + r){ ballY = top + r; ballVY = -ballVY * 0.5f; }
+  if (ballY > bot - r){ ballY = bot - r; ballVY = -ballVY * 0.5f; }
+  float dx = ballX - tgtX, dy = ballY - tgtY;
+  if (dx*dx + dy*dy < (r + 7) * (r + 7)){
+    gScore++; M5.Speaker.tone(2400, 40); gameSpawnTarget();
+    if (gScore % 4 == 0 && holeN < MAX_HOLES){ mbSpot(holeX[holeN], holeY[holeN], 30); holeN++; }   // ogni 4 stelle un buco
+    if (gScore % 5 == 0){ mbSpot(bonusX, bonusY, 24); bonusUntil = millis() + 4000; }               // ogni 5 una stella d'oro
+  }
+  if (bonusUntil > millis()){ dx = ballX - bonusX; dy = ballY - bonusY; if (dx*dx + dy*dy < (r + 7) * (r + 7)){ gScore += 3; bonusUntil = 0; M5.Speaker.tone(3200, 80); } }
+  for (int i = 0; i < holeN; i++){ dx = ballX - holeX[i]; dy = ballY - holeY[i]; if (dx*dx + dy*dy < 7 * 7){ gameOver(); return; } }   // caduto nel buco
+  if (millis() >= mbEnd){ gameOver(); return; }
+}
+void drawStar(int cx, int cy, int r, uint16_t c){
+  for (int k = 0; k < 5; k++){
+    float a = -PI / 2 + k * 2 * PI / 5, a2 = a + PI / 5, a0 = a - PI / 5;
+    canvas.fillTriangle(cx + r * cosf(a), cy + r * sinf(a), cx + r * 0.4f * cosf(a2), cy + r * 0.4f * sinf(a2), cx + r * 0.4f * cosf(a0), cy + r * 0.4f * sinf(a0), c);
+  }
+  canvas.fillCircle(cx, cy, r * 0.42f, c);
+}
+void mbDraw(){
+  for (int i = 0; i < holeN; i++){ canvas.fillCircle(holeX[i], holeY[i], 9, 0x2000); canvas.drawCircle(holeX[i], holeY[i], 9, TFT_RED); }
+  drawStar(tgtX, tgtY, 7, TFT_YELLOW);
+  if (bonusUntil > millis() && ((bonusUntil - millis()) > 1200 || (millis() / 120) % 2)) drawStar(bonusX, bonusY, 9, TFT_ORANGE);
+  canvas.fillCircle((int)ballX, (int)ballY, 5, TFT_CYAN); canvas.drawCircle((int)ballX, (int)ballY, 5, TFT_WHITE);
+  canvas.setTextDatum(middle_right); canvas.setTextColor(COL_MUTED, COL_BG);
+  uint32_t left = mbEnd > millis() ? (mbEnd - millis()) / 1000 + 1 : 0;
+  canvas.drawString((String(left) + " s").c_str(), W - 4, BAR_H + 7);
+}
+
+// ---------------- SERPENTE ----------------
+const int SN_C = 15, SN_COLS = 9, SN_ROWS = 13;     // griglia 9x13 da 15 px
+const int SN_X0 = (W - SN_COLS * SN_C) / 2, SN_Y0 = GTOP + 2;
+#define SN_MAX (SN_COLS * SN_ROWS)
+int8_t snX[SN_MAX], snY[SN_MAX]; int snLen = 0, snDir = 0, snNext = 0;   // 0 su, 1 destra, 2 giu', 3 sinistra
+int snFoodX = 0, snFoodY = 0; uint32_t snStepAt = 0;
+bool snOnBody(int x, int y, int from){ for (int i = from; i < snLen; i++) if (snX[i] == x && snY[i] == y) return true; return false; }
+void snFood(){ do { snFoodX = random(SN_COLS); snFoodY = random(SN_ROWS); } while (snOnBody(snFoodX, snFoodY, 0)); }
+void snStart(){ snLen = 3; for (int i = 0; i < 3; i++){ snX[i] = SN_COLS / 2; snY[i] = SN_ROWS / 2 + i; } snDir = snNext = 0; snFood(); snStepAt = millis(); }
+void snFrame(){
+  uint32_t step = max(110, 330 - snLen * 9);   // piu' lungo = piu' veloce
+  if (millis() - snStepAt < step) return;
+  snStepAt = millis();
+  if ((snNext + 2) % 4 != snDir) snDir = snNext;   // niente inversione su se stesso
+  int nx = snX[0] + (snDir == 1) - (snDir == 3), ny = snY[0] + (snDir == 2) - (snDir == 0);
+  if (nx < 0 || ny < 0 || nx >= SN_COLS || ny >= SN_ROWS || snOnBody(nx, ny, 0)){ gameOver(); return; }
+  bool eat = nx == snFoodX && ny == snFoodY;
+  if (eat && snLen < SN_MAX) snLen++;
+  for (int i = snLen - 1; i > 0; i--){ snX[i] = snX[i - 1]; snY[i] = snY[i - 1]; }
+  snX[0] = nx; snY[0] = ny;
+  if (eat){ gScore++; M5.Speaker.tone(2400, 30); if (snLen >= SN_MAX){ gameOver(); return; } snFood(); }
+}
+void snDraw(){
+  canvas.drawRect(SN_X0 - 1, SN_Y0 - 1, SN_COLS * SN_C + 2, SN_ROWS * SN_C + 2, COL_LINE);
+  canvas.fillRoundRect(SN_X0 + snFoodX * SN_C + 2, SN_Y0 + snFoodY * SN_C + 2, SN_C - 4, SN_C - 4, 4, TFT_RED);
+  for (int i = snLen - 1; i >= 0; i--){
+    uint16_t c = i == 0 ? TFT_GREEN : (i % 2 ? 0x03E0 : 0x0460);
+    canvas.fillRoundRect(SN_X0 + snX[i] * SN_C + 1, SN_Y0 + snY[i] * SN_C + 1, SN_C - 2, SN_C - 2, 3, c);
+  }
+  int hx = SN_X0 + snX[0] * SN_C + SN_C / 2, hy = SN_Y0 + snY[0] * SN_C + SN_C / 2;   // occhi
+  canvas.fillCircle(hx - 3, hy - 2, 2, TFT_WHITE); canvas.fillCircle(hx + 3, hy - 2, 2, TFT_WHITE);
+}
+// trascinamento: appena il dito si sposta di 14 px, il serpente va in quella direzione
+int snTx0 = 0, snTy0 = 0; bool snTouching = false, snSwiped = false;
+void snTap(int x, int y);
+void gameTouch(bool down, int x, int y){
+  if (gameSel != GM_SNAKE || gState != GS_PLAY){ snTouching = false; return; }
+  if (down){
+    if (!snTouching){ snTouching = true; snSwiped = false; snTx0 = x; snTy0 = y; return; }
+    int dx = x - snTx0, dy = y - snTy0;
+    if (!snSwiped && (abs(dx) > 14 || abs(dy) > 14)){
+      snNext = abs(dx) > abs(dy) ? (dx > 0 ? 1 : 3) : (dy > 0 ? 2 : 0);
+      snSwiped = true;
+    }
+  } else {
+    if (snTouching && !snSwiped) snTap(snTx0, snTy0);   // tocco senza trascinare: verso il punto toccato
+    snTouching = false;
+  }
+}
+void snTap(int x, int y){   // direzione verso il tocco, rispetto alla testa
+  int hx = SN_X0 + snX[0] * SN_C + SN_C / 2, hy = SN_Y0 + snY[0] * SN_C + SN_C / 2;
+  int dx = x - hx, dy = y - hy;
+  if (snDir == 0 || snDir == 2) snNext = dx >= 0 ? 1 : 3;   // in verticale si gira a destra/sinistra
+  else snNext = dy >= 0 ? 2 : 0;                             // in orizzontale su/giu'
+}
+
+// ---------------- RIFLESSI ----------------
+#define RF_MAX 3
+struct { int x, y; uint32_t born, life; bool on; } rf[RF_MAX];
+int rfLives = 3; uint32_t rfNextAt = 0; int rfPop = -1; uint32_t rfPopAt = 0;
+void rfStart(){ for (auto& c : rf) c.on = false; rfLives = 3; rfNextAt = millis() + 600; rfPop = -1; }
+uint32_t rfLife(){ return max(700, 1900 - gScore * 35); }
+void rfFrame(){
+  uint32_t now = millis();
+  if (now >= rfNextAt){
+    for (auto& c : rf) if (!c.on){
+      c.x = 26 + random(W - 52); c.y = GTOP + 26 + random(H - GTOP - 52); c.born = now; c.life = rfLife(); c.on = true; break;
+    }
+    rfNextAt = now + max(350, 1100 - gScore * 25) + random(300);
+  }
+  for (auto& c : rf) if (c.on && now - c.born > c.life){ c.on = false; rfLives--; M5.Speaker.tone(500, 120); if (rfLives <= 0){ gameOver(); return; } }
+}
+void rfDraw(){
+  uint32_t now = millis();
+  for (auto& c : rf) if (c.on){
+    float f = 1.0f - (now - c.born) / (float)c.life;
+    int r = 6 + 16 * f;
+    canvas.fillCircle(c.x, c.y, r, f > 0.5f ? TFT_GREEN : f > 0.25f ? TFT_YELLOW : TFT_RED);
+    canvas.drawCircle(c.x, c.y, 22, COL_LINE);
+  }
+  if (rfPop >= 0 && now - rfPopAt < 150) canvas.drawCircle(rf[rfPop].x, rf[rfPop].y, 26, TFT_WHITE);
+  for (int i = 0; i < 3; i++){ int x = W - 10 - i * 11; if (i < rfLives) canvas.fillCircle(x, BAR_H + 7, 4, TFT_RED); else canvas.drawCircle(x, BAR_H + 7, 4, COL_LINE); }
+}
+void rfTap(int x, int y){
+  int best = -1, bd = 30 * 30;   // area generosa: tutto il cerchio grande + margine
+  for (int i = 0; i < RF_MAX; i++) if (rf[i].on){ int dx = x - rf[i].x, dy = y - rf[i].y, d = dx*dx + dy*dy; if (d < bd){ bd = d; best = i; } }
+  if (best >= 0){ rf[best].on = false; gScore++; rfPop = best; rfPopAt = millis(); M5.Speaker.tone(2600, 30); }
+}
+
+// ---------------- comune ----------------
+void gameReset(){ randomSeed(micros()); gScore = 0; gInit = true; gState = GS_TITLE; }
+void gameStart(){
+  randomSeed(micros()); gScore = 0; gState = GS_PLAY;
+  if (gameSel == GM_MARBLE) mbStart(); else if (gameSel == GM_SNAKE) snStart(); else rfStart();
+}
+void gameKey2(){ gameSel = (gameSel + 1) % GM_COUNT; gState = GS_TITLE; }
+void gameTap(int x, int y){
+  if (gState == GS_TITLE){ gameStart(); return; }
+  if (gState == GS_OVER){ if (millis() - gOverAt > 700) gameStart(); return; }   // pausa: non riparte per sbaglio
+  if (gameSel == GM_REFLEX) rfTap(x, y);   // il serpente si guida con gameTouch (trascinamento)
+}
 void renderGame(){
-  if(!gInit) gameReset();
-  // inclinazione -> accelerazione della biglia (BMI270)
-  float ax=0,ay=0,az=0; M5.Imu.update(); M5.Imu.getAccelData(&ax,&ay,&az);
-  ballVX += ay*1.4f; ballVY += ax*1.4f;
-  ballVX *= 0.90f;  ballVY *= 0.90f;        // attrito
-  ballX  += ballVX; ballY  += ballVY;
-  // rimbalzo sui bordi (area di gioco sotto la barra, sopra il punteggio)
-  const int r=5, top=BAR_H+2, bot=H-16, lft=2, rgt=W-2;
-  if(ballX<lft+r){ ballX=lft+r; ballVX=-ballVX*0.5f; }
-  if(ballX>rgt-r){ ballX=rgt-r; ballVX=-ballVX*0.5f; }
-  if(ballY<top+r){ ballY=top+r; ballVY=-ballVY*0.5f; }
-  if(ballY>bot-r){ ballY=bot-r; ballVY=-ballVY*0.5f; }
-  // bersaglio raggiunto
-  float dx=ballX-tgtX, dy=ballY-tgtY;
-  if(dx*dx+dy*dy < (r+6)*(r+6)){ gScore++; M5.Speaker.tone(2400,40); gameSpawnTarget(); }
-  // disegno
+  if (!gInit) gameReset();
+  if (gState == GS_PLAY){
+    if (gameSel == GM_MARBLE) mbFrame(); else if (gameSel == GM_SNAKE) snFrame(); else rfFrame();
+  }
   canvas.fillSprite(COL_BG); statusBar();
-  canvas.fillCircle(tgtX,tgtY,6,TFT_YELLOW); canvas.drawCircle(tgtX,tgtY,6,TFT_WHITE);
-  canvas.fillCircle((int)ballX,(int)ballY,r,TFT_CYAN); canvas.drawCircle((int)ballX,(int)ballY,r,TFT_WHITE);
-  canvas.setTextFont(&fonts::Font0); canvas.setTextDatum(middle_center); canvas.setTextColor(TFT_WHITE,COL_BG);
-  char b[32]; sprintf(b,"Punti: %d   KEY2=reset", gScore); canvas.drawString(b, W/2, H-8);
+  canvas.setTextFont(&fonts::Font0);
+  canvas.setTextDatum(middle_left); canvas.setTextColor(COL_ACCENT, COL_BG);
+  canvas.drawString(GAME_NAME[gameSel], 4, BAR_H + 7);
+  if (gState != GS_TITLE){
+    canvas.setTextDatum(middle_center); canvas.setTextColor(TFT_WHITE, COL_BG);
+    canvas.drawString(String(gScore).c_str(), W/2 + 6, BAR_H + 7);
+  }
+  if (gState == GS_PLAY || gState == GS_OVER){
+    if (gameSel == GM_MARBLE) mbDraw(); else if (gameSel == GM_SNAKE) snDraw(); else rfDraw();
+  }
+  canvas.setTextDatum(middle_center);
+  if (gState == GS_TITLE){
+    canvas.setTextFont(&fonts::Font4); canvas.setTextColor(COL_ACCENT, COL_BG); canvas.drawString(GAME_NAME[gameSel], W/2, H/2 - 50);
+    canvas.setTextFont(&fonts::Font0); canvas.setTextColor(TFT_WHITE, COL_BG);
+    canvas.drawString(GAME_HELP[gameSel][0], W/2, H/2 - 20); canvas.drawString(GAME_HELP[gameSel][1], W/2, H/2 - 8);
+    canvas.setTextColor(TFT_YELLOW, COL_BG); canvas.drawString(("record: " + String(gRecord[gameSel])).c_str(), W/2, H/2 + 18);
+    canvas.setTextColor(TFT_GREEN, COL_BG); canvas.drawString("tocca per giocare", W/2, H/2 + 44);
+    canvas.setTextColor(COL_MUTED, COL_BG); canvas.drawString("KEY2: altro gioco", W/2, H - 14);
+  } else if (gState == GS_OVER){
+    canvas.fillRoundRect(10, H/2 - 46, W - 20, 92, 8, COL_PANEL); canvas.drawRoundRect(10, H/2 - 46, W - 20, 92, 8, COL_LINE);
+    canvas.setTextFont(&fonts::Font2); canvas.setTextColor(TFT_WHITE, COL_PANEL); canvas.drawString("FINE!", W/2, H/2 - 32);
+    canvas.setTextFont(&fonts::Font4); canvas.setTextColor(TFT_YELLOW, COL_PANEL); canvas.drawString(String(gScore).c_str(), W/2, H/2 - 6);
+    canvas.setTextFont(&fonts::Font0);
+    canvas.setTextColor(gNewRecord ? TFT_GREEN : COL_MUTED, COL_PANEL);
+    canvas.drawString(gNewRecord ? "NUOVO RECORD!" : ("record: " + String(gRecord[gameSel])).c_str(), W/2, H/2 + 18);
+    canvas.setTextColor(COL_MUTED, COL_PANEL); canvas.drawString("tocca: di nuovo", W/2, H/2 + 34);
+  }
   canvas.setTextDatum(top_left);
-  canvas.pushSprite(0,0);
+  canvas.pushSprite(0, 0);
 }
+// ================= PAGINA MOUSE: AIR MOUSE / TOUCHPAD / PRESENTAZIONE =================
+// KEY2 = tasto sinistro vero (tenuto = trascina), o "avanti" in presentazione.
+// Tocco sulla riga del titolo = vista successiva.
+enum { MV_AIR, MV_PAD, MV_SLIDE };
+const char* MOUSE_VIEW[] = { "AIR MOUSE", "TOUCHPAD", "PRESENTAZIONE" };
+int mouseView = MV_AIR;
+const float SENS_V[] = { 280.0f, 500.0f, 850.0f };
+const char* SENS_N[] = { "lenta", "media", "veloce" };
+int mouseSensIdx = 1;
+Preferences mousePrefs;
+void mouseLoadPrefs(){ mousePrefs.begin("mouse", true); mouseSensIdx = constrain(mousePrefs.getInt("sens", 1), 0, 2); mouseView = constrain(mousePrefs.getInt("view", 0), 0, 2); mousePrefs.end(); mouseSens = SENS_V[mouseSensIdx]; }
+void mouseSavePrefs(){ mousePrefs.begin("mouse", false); mousePrefs.putInt("sens", mouseSensIdx); mousePrefs.putInt("view", mouseView); mousePrefs.end(); }
+bool mouseReady(){ return mouseInited && bleConnected; }
+
+// --- pulsanti ---
+TBtn mbLock  = { 4,  H - 52, 62, 30, "BLOCCA", 0x4208 };
+TBtn mbRight = { 69, H - 52, 62, 30, "DESTRO", 0x2A69 };
+TBtn mbPadL  = { 4,  H - 46, 62, 30, "SX", 0x2A69 };
+TBtn mbPadR  = { 69, H - 46, 62, 30, "DX", 0x2A69 };
+TBtn sbNext  = { 4,  BAR_H + 34, W - 8, 66, "AVANTI", 0x0400 };
+TBtn sbPrev  = { 4,  BAR_H + 104, W - 8, 30, "INDIETRO", 0x4208 };
+TBtn sbStart = { 4,  BAR_H + 138, 41, 30, "INIZIO", 0x2A69 };
+TBtn sbEnd   = { 47, BAR_H + 138, 41, 30, "FINE", 0x2A69 };
+TBtn sbBlack = { 90, BAR_H + 138, 41, 30, "NERO", 0x2A69 };
+const int PAD_TOP = BAR_H + 30, PAD_BOT = H - 52, PAD_SCROLL_X = W - 22;
+uint32_t slideStart = 0;      // inizio presentazione (per il cronometro)
+uint32_t mbFlashAt = 0; const TBtn* mbFlash = nullptr;
+
+void mouseBtnClick(uint8_t b){ if (!mouseReady()) return; mouseSend(mBtns | b, 0, 0, 0); delay(25); mouseSend(mBtns, 0, 0, 0); }
+void slideKey(uint8_t key){ if (!compKeyboardReady()) return; kbTap(0, key); }
+void flashBtn(const TBtn& b){ mbFlash = &b; mbFlashAt = millis(); }
+void drawBtnF(const TBtn& b){ drawBtnC(b, (mbFlash == &b && millis() - mbFlashAt < 160) ? (uint16_t)COL_ACCENT : b.col); }
+
+// KEY2: premuto/rilasciato (chiamata a ogni giro col suo stato)
+void mouseKey(bool down){
+  static bool was = false;
+  if (down == was) return;
+  was = down;
+  if (mouseView == MV_SLIDE){ if (down){ slideKey(0x4F); if (!slideStart) slideStart = millis(); flashBtn(sbNext); } return; }   // freccia destra
+  mBtns = down ? (mBtns | 1) : (mBtns & ~1);
+  if (mouseReady()) mouseSend(mBtns, 0, 0, 0);
+}
+
+// touchpad: trascinamento continuo, tocco breve = click, striscia a destra = rotellina
+struct { bool on; int x0, y0, lx, ly; uint32_t t0; bool moved; bool scroll; float acc; } pad = {};
+void mouseTouch(bool down, int x, int y){
+  if (mouseView != MV_PAD) { pad.on = false; return; }
+  if (down){
+    if (!pad.on){
+      if (y < PAD_TOP || y >= PAD_BOT){ return; }   // i pulsanti li gestisce il tocco normale
+      pad = {}; pad.on = true; pad.x0 = pad.lx = x; pad.y0 = pad.ly = y; pad.t0 = millis(); pad.scroll = x >= PAD_SCROLL_X; return;
+    }
+    int dx = x - pad.lx, dy = y - pad.ly; pad.lx = x; pad.ly = y;
+    if (abs(x - pad.x0) > 6 || abs(y - pad.y0) > 6) pad.moved = true;
+    if (!mouseReady()) return;
+    if (pad.scroll){
+      pad.acc += -dy / 6.0f;                               // ~6 px per scatto della rotellina
+      int w = (int)pad.acc; pad.acc -= w;
+      if (w) mouseSend(mBtns, 0, 0, constrain(w, -10, 10));
+    } else if (dx || dy){
+      float sp = sqrtf(dx * dx + dy * dy);
+      float g = (1.6f + sp * 0.35f) * (mouseSensIdx + 1) * 0.6f;   // accelerazione: veloce = va piu' lontano
+      mouseSend(mBtns, constrain((int)(dx * g), -120, 120), constrain((int)(dy * g), -120, 120), 0);
+    }
+  } else if (pad.on){
+    if (!pad.moved && !pad.scroll && millis() - pad.t0 < 250) mouseBtnClick(1);   // tocco breve = click
+    pad.on = false;
+  }
+}
+
+void mouseTap(int x, int y){
+  if (y < BAR_H + 18){   // riga del titolo: vista successiva
+    mouseView = (mouseView + 1) % 3; mouseSavePrefs();
+    if (mouseView == MV_AIR) mouseCalibrate();
+    return;
+  }
+  if (mouseView == MV_AIR){
+    if (hit(mbLock, x, y)){ mouseHold = !mouseHold; if (!mouseHold) mouseCalibrate(); flashBtn(mbLock); }
+    else if (hit(mbRight, x, y)){ mouseBtnClick(2); flashBtn(mbRight); }
+    else if (y >= H - 92 && y < H - 58){ mouseSensIdx = constrain(x * 3 / W, 0, 2); mouseSens = SENS_V[mouseSensIdx]; mouseSavePrefs(); }
+  } else if (mouseView == MV_PAD){
+    if (y >= PAD_BOT){ if (x < W/2){ mouseBtnClick(1); flashBtn(mbPadL); } else { mouseBtnClick(2); flashBtn(mbPadR); } }
+  } else {
+    if (hit(sbNext, x, y)){ slideKey(0x4F); if (!slideStart) slideStart = millis(); flashBtn(sbNext); }   // freccia destra
+    else if (hit(sbPrev, x, y)){ slideKey(0x50); flashBtn(sbPrev); }                                     // freccia sinistra
+    else if (hit(sbStart, x, y)){ slideKey(0x3E); slideStart = millis(); flashBtn(sbStart); }           // F5
+    else if (hit(sbEnd, x, y)){ slideKey(0x29); flashBtn(sbEnd); }                                       // Esc
+    else if (hit(sbBlack, x, y)){ slideKey(0x05); flashBtn(sbBlack); }                                   // B = schermo nero
+    else if (y > BAR_H + 174){ slideStart = 0; }                                                          // tocco sul tempo = azzera
+  }
+}
+
 void renderMouse(){
   canvas.fillSprite(COL_BG); statusBar();
   canvas.setTextFont(&fonts::Font0); canvas.setTextDatum(middle_center);
-  bool conn = mouseInited && bleConnected;
-  canvas.setTextColor(conn?TFT_GREEN:TFT_ORANGE, COL_BG);
-  canvas.drawString(conn?"BLE: connesso":"BLE: in attesa...", W/2, BAR_H+16);
-  canvas.setTextColor(COL_MUTED, COL_BG);
-  canvas.drawString(conn?"":"accoppia da Windows", W/2, BAR_H+32);
+  char t[32]; snprintf(t, sizeof(t), "%s  %d/3 >", MOUSE_VIEW[mouseView], mouseView + 1);
+  canvas.setTextColor(COL_ACCENT, COL_BG); canvas.drawString(t, W/2, BAR_H + 8);
+  bool conn = mouseReady();
+  canvas.setTextColor(conn ? TFT_GREEN : TFT_ORANGE, COL_BG);
+  canvas.drawString(conn ? "collegato al PC" : "associa il Nesso al PC", W/2, BAR_H + 20);
 
-  // pallino centrale (vero joystick): direzione = verso il bordo, distanza =
-  // velocita'; torna SEMPRE al centro appena il polso torna alla posa calibrata.
-  int cx=W/2, cy=BAR_H+110, R=56;
-  canvas.drawCircle(cx,cy,R,TFT_DARKGREY);
-  canvas.drawLine(cx-R,cy,cx+R,cy,0x3186);
-  canvas.drawLine(cx,cy-R,cx,cy+R,0x3186);
-  int px = cx + (int)constrain(sAX/MOUSE_MAXTILT*R, -R, R);
-  int py = cy - (int)constrain(sAY/MOUSE_MAXTILT*R, -R, R);
-  float dd = sqrtf(sAX*sAX+sAY*sAY);
-  uint16_t bc = mouseHold?TFT_RED:(dd<MOUSE_DEAD?TFT_DARKGREY:TFT_CYAN);
-  canvas.fillCircle(px,py,9,bc);
-  canvas.drawCircle(px,py,9,TFT_WHITE);
-
-  canvas.setTextColor(mouseHold?TFT_RED:COL_MUTED, COL_BG);
-  canvas.drawString(mouseHold?"BLOCCATO (tocca per riprendere)":"tocca = blocca puntatore", W/2, H-40);
-  canvas.setTextColor(COL_MUTED, COL_BG);
-  canvas.drawString("KEY2 = click sinistro", W/2, H-14);
+  if (mouseView == MV_AIR){
+    int cx = W/2, cy = BAR_H + 74, R = 40;
+    canvas.drawCircle(cx, cy, R, TFT_DARKGREY);
+    canvas.drawLine(cx - R, cy, cx + R, cy, 0x3186); canvas.drawLine(cx, cy - R, cx, cy + R, 0x3186);
+    int px = cx + (int)constrain(sAX / MOUSE_MAXTILT * R, -R, R);
+    int py = cy - (int)constrain(sAY / MOUSE_MAXTILT * R, -R, R);
+    float dd = sqrtf(sAX * sAX + sAY * sAY);
+    uint16_t bc = mouseHold ? TFT_RED : (dd < MOUSE_DEAD ? TFT_DARKGREY : TFT_CYAN);
+    canvas.fillCircle(px, py, 8, bc); canvas.drawCircle(px, py, 8, TFT_WHITE);
+    if (mBtns & 1){ canvas.setTextColor(TFT_YELLOW, COL_BG); canvas.drawString("trascino", cx, cy + R + 8); }
+    for (int i = 0; i < 3; i++){   // sensibilita'
+      TBtn s = { 4 + i * 44, H - 90, 40, 26, SENS_N[i], i == mouseSensIdx ? (uint16_t)0x0A69 : (uint16_t)COL_PANEL };
+      drawBtn(s);
+    }
+    mbLock.lbl = mouseHold ? "SBLOCCA" : "BLOCCA";
+    drawBtnF(mbLock); drawBtnF(mbRight);
+    canvas.setTextDatum(middle_center); canvas.setTextColor(COL_MUTED, COL_BG);
+    canvas.drawString("KEY2: click e trascina", W/2, H - 12);
+  } else if (mouseView == MV_PAD){
+    canvas.fillRoundRect(4, PAD_TOP, PAD_SCROLL_X - 8, PAD_BOT - PAD_TOP - 4, 6, COL_PANEL);
+    canvas.fillRoundRect(PAD_SCROLL_X, PAD_TOP, W - PAD_SCROLL_X - 4, PAD_BOT - PAD_TOP - 4, 6, 0x2124);
+    for (int y = PAD_TOP + 14; y < PAD_BOT - 14; y += 14) canvas.drawFastHLine(PAD_SCROLL_X + 4, y, W - PAD_SCROLL_X - 12, COL_LINE);
+    canvas.setTextColor(COL_MUTED, COL_PANEL);
+    canvas.drawString("trascina = muovi", (PAD_SCROLL_X) / 2, (PAD_TOP + PAD_BOT) / 2 - 6);
+    canvas.drawString("tocco = click", (PAD_SCROLL_X) / 2, (PAD_TOP + PAD_BOT) / 2 + 6);
+    if (pad.on && !pad.scroll) canvas.fillCircle(pad.lx, pad.ly, 6, COL_ACCENT);
+    drawBtnF(mbPadL); drawBtnF(mbPadR);
+    canvas.setTextDatum(middle_center); canvas.setTextColor(COL_MUTED, COL_BG);
+    canvas.drawString("a destra: rotellina", W/2, H - 8);
+  } else {
+    drawBtnF(sbNext);
+    canvas.fillTriangle(W/2 + 30, BAR_H + 58, W/2 + 30, BAR_H + 76, W/2 + 44, BAR_H + 67, TFT_WHITE);
+    drawBtnF(sbPrev); drawBtnF(sbStart); drawBtnF(sbEnd); drawBtnF(sbBlack);
+    uint32_t e = slideStart ? millis() - slideStart : 0;
+    canvas.setTextDatum(middle_center);
+    canvas.setTextFont(&fonts::Font4); canvas.setTextColor(slideStart ? TFT_WHITE : COL_LINE, COL_BG);
+    char b[12]; snprintf(b, sizeof(b), "%02lu:%02lu", (unsigned long)(e / 60000), (unsigned long)((e / 1000) % 60));
+    canvas.drawString(b, W/2, BAR_H + 186);
+    canvas.setTextFont(&fonts::Font0); canvas.setTextColor(COL_MUTED, COL_BG);
+    canvas.drawString("KEY2 = avanti", W/2, H - 8);
+  }
   canvas.setTextDatum(top_left);
-  canvas.pushSprite(0,0);
+  canvas.pushSprite(0, 0);
 }
 // ---- pagina GPS: 5 viste (KEY2), vedi GV_* ----
 uint32_t gpsArmAt = 0;   // doppio tocco: primo tocco "arma", il secondo entro 2 s conferma
@@ -2483,70 +3409,144 @@ void gpsTap(){
     } else { gpsArmAt = millis(); gpsSyncState = "tocca ancora: conferma"; }
   } else if (gpsView != GV_SKY) gpsTimeSync();
 }
-void renderWxNow(){
-  int cx=W/2, cy=BAR_H+50, r=34;
-  drawWxIcon(cx, cy, r, wxCat, millis());
-  canvas.setTextFont(&fonts::Font4); canvas.setTextDatum(middle_center); canvas.setTextColor(TFT_WHITE,COL_BG);
-  char tb[12]; sprintf(tb,"%.1f C", wxTemp);
-  canvas.drawString(tb, W/2, BAR_H+96);
-  canvas.setTextFont(&fonts::Font0); canvas.setTextColor(COL_ACCENT,COL_BG);
-  canvas.drawString(wxDesc.c_str(), W/2, BAR_H+114);
-  canvas.setTextDatum(top_left); canvas.setTextColor(TFT_WHITE,COL_BG);
-  int y=BAR_H+130;
-  canvas.setCursor(8,y); canvas.printf("Percepita : %.1f C", wxFeels); y+=15;
-  canvas.setCursor(8,y); canvas.printf("Umidita'  : %.0f %%", wxHum); y+=15;
-  canvas.setCursor(8,y); canvas.printf("Vento     : %.1f km/h", wxWindSpd); y+=15;
-  canvas.setTextColor(COL_MUTED,COL_BG);
-  canvas.setCursor(8,y); canvas.printf("agg. %lu s fa", (unsigned long)((millis()-wxUpdated)/1000));
-}
-void renderWxForecast(){
-  canvas.setTextFont(&fonts::Font0); canvas.setTextDatum(middle_center); canvas.setTextColor(COL_ACCENT,COL_BG);
-  canvas.drawString("PROSSIME ORE", W/2, BAR_H+12);
-  canvas.setTextDatum(top_left);
-  if (wxFcCount==0){
-    canvas.setTextDatum(middle_center); canvas.setTextColor(COL_MUTED,COL_BG);
-    canvas.drawString("nessun dato", W/2, BAR_H+70);
-    canvas.setTextDatum(top_left);
+// ================= PAGINA METEO: ORA / PROSSIME ORE / PROSSIMI GIORNI =================
+const char* WX_VIEW[] = { "ORA", "PROSSIME ORE", "PROSSIMI GIORNI" };
+// icona: di notte il sereno e' una luna
+void drawWxIconDN(int cx, int cy, int r, int code, bool day, uint32_t t){
+  int cat = wmoCat(code);
+  if (cat == WX_CLEAR && !day){
+    canvas.fillCircle(cx, cy, (int)(r * 0.55f), 0xEF5D);
+    canvas.fillCircle(cx + (int)(r * 0.25f), cy - (int)(r * 0.18f), (int)(r * 0.48f), COL_BG);
     return;
   }
-  int rowH = (H-BAR_H-40) / wxFcCount;
-  for (int i=0;i<wxFcCount;i++){
-    int y = BAR_H+24 + i*rowH;
-    time_t t=(time_t)wxFcTime[i]; struct tm* ti=localtime(&t);
-    char hb[8]; sprintf(hb,"%02d:00", ti?ti->tm_hour:0);
-    canvas.fillRoundRect(2,y,W-4,rowH-2,3,COL_PANEL);
-    canvas.setTextColor(TFT_WHITE,COL_PANEL); canvas.setTextDatum(middle_left);
-    canvas.drawString(hb, 8, y+rowH/2);
-    drawWxIcon(W/2, y+rowH/2, 14, wxFcCat[i], millis()+i*400);
-    canvas.setTextDatum(middle_right); canvas.setTextColor(TFT_WHITE,COL_PANEL);
-    char tb[8]; sprintf(tb,"%.0f C", wxFcTemp[i]);
-    canvas.drawString(tb, W-8, y+rowH/2);
-    canvas.setTextDatum(top_left);
+  drawWxIcon(cx, cy, r, cat, t);
+}
+uint16_t tempCol(float t){ return t < 0 ? 0x7DFF : t < 10 ? 0x5DDF : t < 20 ? TFT_GREEN : t < 28 ? TFT_YELLOW : TFT_ORANGE; }
+String hhmm(time_t t){ struct tm* x = localtime(&t); char b[6]; snprintf(b, sizeof(b), "%02d:%02d", x ? x->tm_hour : 0, x ? x->tm_min : 0); return String(b); }
+
+void renderWxNow(int y0){
+  drawWxIconDN(W/2, y0 + 26, 24, wxCode >= 0 ? wxCode : catToWmo(wxCat), wxIsDay, millis());
+  canvas.setTextDatum(middle_center);
+  canvas.setTextFont(&fonts::Font7); canvas.setTextSize(0.85f); canvas.setTextColor(tempCol(wxTemp), COL_BG);
+  int ti = (int)roundf(wxTemp);
+  canvas.drawString(String(ti).c_str(), W/2 - 6, y0 + 70);
+  int tw = canvas.textWidth(String(ti).c_str());
+  canvas.setTextSize(1); canvas.setTextFont(&fonts::Font2);
+  canvas.drawString("C", W/2 - 6 + tw / 2 + 9, y0 + 58);
+  canvas.drawCircle(W/2 - 6 + tw / 2 + 3, y0 + 52, 2, tempCol(wxTemp));   // il simbolo dei gradi
+  canvas.setTextColor(TFT_WHITE, COL_BG); canvas.drawString(wxDesc.c_str(), W/2, y0 + 98);
+  canvas.setTextFont(&fonts::Font0);
+  int y = y0 + 108; char b[24];
+  snprintf(b, sizeof(b), "%.0f C", wxFeels);                         wifiRow(y, "percepita", b, tempCol(wxFeels)); y += 11;
+  snprintf(b, sizeof(b), "%.0f %%", wxHum);                          wifiRow(y, "umidita'", b, TFT_WHITE); y += 11;
+  snprintf(b, sizeof(b), "%.0f km/h %s", wxWindSpd, windDir(wxWindDir)); wifiRow(y, "vento", b, wxWindSpd > 40 ? TFT_ORANGE : TFT_WHITE); y += 11;
+  snprintf(b, sizeof(b), "%.0f hPa", wxPress);                       wifiRow(y, "pressione", b, TFT_WHITE); y += 11;
+  if (wxSunrise){ wifiRow(y, "alba / tramonto", hhmm(wxSunrise) + " " + hhmm(wxSunset), TFT_YELLOW); }
+}
+
+void renderWxHours(int y0){
+  if (wxHCount < 2){ canvas.setTextDatum(middle_center); canvas.setTextColor(COL_MUTED, COL_BG); canvas.drawString("nessuna previsione oraria", W/2, H/2); return; }
+  // icone ogni 3 ore
+  for (int i = 0; i < wxHCount; i += 3){
+    int x = 10 + i * (W - 20) / (wxHCount - 1);
+    drawWxIconDN(x, y0 + 10, 8, wxHCode[i], true, millis() + i * 300);
+  }
+  // linea della temperatura
+  float mn = 1e9, mx = -1e9; for (int i = 0; i < wxHCount; i++){ mn = min(mn, wxHTemp[i]); mx = max(mx, wxHTemp[i]); }
+  if (mx - mn < 4){ float c = (mx + mn) / 2; mn = c - 2; mx = c + 2; }
+  const int gx = 10, gw = W - 20, gy = y0 + 32, gh = 64;
+  int px = 0, py = 0;
+  for (int i = 0; i < wxHCount; i++){
+    int x = gx + i * gw / (wxHCount - 1);
+    int y = gy + gh - (int)((wxHTemp[i] - mn) / (mx - mn) * gh);
+    if (i) canvas.drawWideLine(px, py, x, y, 2, tempCol(wxHTemp[i]));
+    canvas.fillCircle(x, y, 2, tempCol(wxHTemp[i]));
+    if (i % 3 == 0){
+      canvas.setTextDatum(bottom_center); canvas.setTextColor(TFT_WHITE, COL_BG);
+      canvas.drawString(String((int)roundf(wxHTemp[i])).c_str(), x, y - 4);
+    }
+    px = x; py = y;
+  }
+  // barre della probabilita' di pioggia
+  const int ry = gy + gh + 14, rh = 40;
+  canvas.drawFastHLine(gx - 4, ry + rh, gw + 8, COL_LINE);
+  int bw = max(3, gw / wxHCount - 2);
+  for (int i = 0; i < wxHCount; i++){
+    int x = gx + i * gw / (wxHCount - 1) - bw / 2;
+    int h = wxHRain[i] * rh / 100;
+    if (h) canvas.fillRect(x, ry + rh - h, bw, h, wxHRain[i] >= 60 ? 0x2B7F : 0x5DDF);
+  }
+  canvas.setTextDatum(top_left); canvas.setTextColor(0x5DDF, COL_BG); canvas.drawString("pioggia %", gx - 4, ry - 10);
+  // ore
+  canvas.setTextDatum(top_center); canvas.setTextColor(COL_MUTED, COL_BG);
+  for (int i = 0; i < wxHCount; i += 3){
+    time_t t = wxHTime[i]; struct tm* x = localtime(&t);
+    char b[4]; snprintf(b, sizeof(b), "%02d", x ? x->tm_hour : 0);
+    canvas.drawString(b, gx + i * gw / (wxHCount - 1), ry + rh + 3);
   }
 }
+
+void renderWxDays(int y0){
+  if (!wxDCount){ canvas.setTextDatum(middle_center); canvas.setTextColor(COL_MUTED, COL_BG); canvas.drawString("nessuna previsione", W/2, H/2); return; }
+  static const char* DN[] = { "Dom", "Lun", "Mar", "Mer", "Gio", "Ven", "Sab" };
+  float mn = 1e9, mx = -1e9; for (int i = 0; i < wxDCount; i++){ mn = min(mn, wxDMin[i]); mx = max(mx, wxDMax[i]); }
+  if (mx - mn < 1) mx = mn + 1;
+  const int rowH = 33;
+  for (int i = 0; i < wxDCount; i++){
+    int y = y0 + 2 + i * rowH;
+    canvas.fillRoundRect(2, y, W - 4, rowH - 3, 4, COL_PANEL);
+    time_t t = wxDTime[i]; struct tm* x = localtime(&t);
+    canvas.setTextDatum(middle_left); canvas.setTextColor(i == 0 ? COL_ACCENT : TFT_WHITE, COL_PANEL);
+    canvas.drawString(i == 0 ? "Oggi" : DN[x ? x->tm_wday : 0], 6, y + 9);
+    drawWxIconDN(17, y + 22, 7, wxDCode[i], true, millis() + i * 400);
+    if (wxDRain[i] >= 20){ canvas.setTextColor(0x5DDF, COL_PANEL); canvas.drawString((String(wxDRain[i]) + "%").c_str(), 30, y + 22); }
+    // barra min-max sulla scala dei 5 giorni
+    int bx = 58, bw = W - 64;
+    int x0 = bx + (int)((wxDMin[i] - mn) / (mx - mn) * bw), x1 = bx + (int)((wxDMax[i] - mn) / (mx - mn) * bw);
+    canvas.fillRoundRect(x0, y + 20, max(4, x1 - x0), 5, 2, tempCol(wxDMax[i]));
+    canvas.setTextDatum(middle_left);  canvas.setTextColor(0x5DDF, COL_PANEL);         canvas.drawString(String((int)roundf(wxDMin[i])).c_str(), bx, y + 9);
+    canvas.setTextDatum(middle_right); canvas.setTextColor(tempCol(wxDMax[i]), COL_PANEL); canvas.drawString(String((int)roundf(wxDMax[i])).c_str(), W - 6, y + 9);
+  }
+}
+
 void renderWeather(){
   canvas.fillSprite(COL_BG); statusBar();
   canvas.setTextFont(&fonts::Font0); canvas.setTextDatum(middle_center);
-  bool haveFix = gps.location.isValid();
-  canvas.setTextColor((haveFix||gLocValid)?TFT_GREEN:TFT_ORANGE, COL_BG);
-  canvas.drawString(haveFix?"GPS: fix ok":(gLocValid?"posizione: app":"GPS: in attesa..."), W/2, BAR_H+8);
-  canvas.setTextDatum(top_left);
-
-  if (wxHaveData){
-    if (wxView==0) renderWxNow(); else renderWxForecast();
+  char t[32]; snprintf(t, sizeof(t), "%s  %d/3", WX_VIEW[wxView], wxView + 1);
+  canvas.setTextColor(COL_ACCENT, COL_BG); canvas.drawString(t, W/2, BAR_H + 8);
+  int y0 = BAR_H + 18;
+  if (!wxHaveData){
+    double la, lo; bool loc = wxLocation(la, lo);
+    canvas.setTextColor(TFT_WHITE, COL_BG); canvas.drawString("nessun dato meteo", W/2, H/2 - 40);
+    canvas.setTextColor(COL_MUTED, COL_BG);
+    canvas.drawString(loc ? "posizione: ok" : "posizione: manca", W/2, H/2 - 16);
+    canvas.drawString(gWifiSsid.length() ? "WiFi: impostato" : "WiFi: manca", W/2, H/2 - 4);
+    canvas.drawString("oppure dall'app:", W/2, H/2 + 18);
+    canvas.drawString("Meteo > Manda al Nesso", W/2, H/2 + 30);
   } else {
-    canvas.setTextDatum(middle_center); canvas.setTextColor(COL_MUTED,COL_BG);
-    canvas.drawString("nessun dato ancora", W/2, BAR_H+90);
-    canvas.setTextDatum(top_left);
+    switch (wxView){ case 0: renderWxNow(y0); break; case 1: renderWxHours(y0); break; default: renderWxDays(y0); }
   }
-
   canvas.setTextFont(&fonts::Font0); canvas.setTextDatum(middle_center);
-  canvas.setTextColor(wxBusy?TFT_ORANGE:COL_MUTED, COL_BG);
-  canvas.drawString(wxState.c_str(), W/2, H-28);
-  canvas.setTextColor(COL_MUTED, COL_BG);
-  canvas.drawString("tocco=vista  KEY2=aggiorna", W/2, H-14);
+  if (wxBusy || !wxHaveData) { canvas.setTextColor(wxBusy ? TFT_YELLOW : COL_MUTED, COL_BG); canvas.drawString(wxState.c_str(), W/2, H - 22); }
+  else {
+    canvas.setTextColor(COL_MUTED, COL_BG);
+    uint32_t age = (millis() - wxUpdated) / 60000;
+    String s = (age < 1 ? String("ora") : (age < 120 ? String(age) + " min fa" : hhmm(wxUpdatedAt))) + " - " + wxSource;
+    canvas.drawString(s.c_str(), W/2, H - 22);
+  }
+  canvas.setTextColor(COL_MUTED, COL_BG); canvas.drawString("tocco: aggiorna", W/2, H - 10);
   canvas.setTextDatum(top_left);
-  canvas.pushSprite(0,0);
+  canvas.pushSprite(0, 0);
+}
+
+// sulla pagina METEO, con dati vecchi (> 30 min) e WiFi impostato: aggiorno da solo
+void weatherAutoPoll(){
+  if (page != PG_WEATHER || wxBusy || !screenOn || millis() - pageEnterAt < 2500) return;
+  bool stale = !wxHaveData || millis() - wxUpdated > 30 * 60000UL;
+  if (!stale || (wxTriedAt && millis() - wxTriedAt < 10 * 60000UL)) return;
+  double la, lo; if (!wxLocation(la, lo) || gWifiSsid.length() == 0) return;
+  wxTriedAt = millis();
+  weatherFetch(); render();
 }
 void renderBarOnly(){ statusBar(); canvas.pushSprite(0,0); }
 void render(){
@@ -2580,6 +3580,7 @@ void wakeScreen(){            // backlight ON
   render();
 }
 void onEnter(){
+  pageEnterAt = millis();
   if(page==PG_DRAW){ canvas.fillSprite(TFT_BLACK); lastDX=lastDY=-1; }
   // LoRa: ricevo SOLO sulla pagina LORA; altrove il radio va in standby
   // (niente transitori RF in background che falsavano i pulsanti).
@@ -2590,7 +3591,7 @@ void onEnter(){
   if(page==PG_WIFI && wifiN!=-1 && (wifiN==-2 || millis()-wifiScanAt>60000)) wifiScanStart();   // lista vecchia: ricerco
   if(page==PG_SETUP) setupMode=0;
   if(page==PG_GAME)  gameReset();
-  if(page==PG_MOUSE){ mouseInit(); mouseCalibrate(); mouseHold=false; }
+  if(page==PG_MOUSE){ mouseInit(); mouseCalibrate(); mouseHold=false; mBtns=0; }
   if(page==PG_GPS)     { gpsInit(); gpsSyncState=""; gpsArmAt=0; }   // la vista resta quella di prima
   if(page==PG_WEATHER) { gpsInit(); }   // serve il GPS anche qui per la posizione
   autoRotate(true);   // COMPANION in orizzontale, il resto in verticale; si gira col dispositivo
@@ -2603,22 +3604,23 @@ void key2Action(){
     case PG_LEVEL: levelMode ^= 1; break;
     case PG_WIFI:  wifiKey2(); break;
     case PG_LORA:  loraKey2(); break;
-    case PG_IR:    irMode ^= 1; break;   // commuta tra SPEGNI e ACCENDI (invio col tocco)
-    case PG_TORCH: torchLevel=(torchLevel+1)%TORCH_N; break;
-    case PG_CRONO: if(cronoRun){ cronoAcc+=millis()-cronoStart; cronoRun=false; } else { cronoStart=millis(); cronoRun=true; } break;
-    case PG_GAME:  gameReset(); break;
+    case PG_IR:    irKey2(); break;
+    case PG_TORCH: torchKey2(); break;
+    case PG_CRONO: cronoKey2(); break;
+    case PG_GAME:  gameKey2(); break;
     case PG_MOUSE: mouseClick(); break;
     case PG_GPS:     gpsView=(gpsView+1)%GPS_VIEWS; gpsArmAt=0; gpsSyncState=""; break;
-    case PG_WEATHER: weatherFetch(); break;
+    case PG_WEATHER: wxView=(wxView+1)%3; break;
     case PG_SETUP:
-      setupMode=(setupMode+1)%NUM_SETUP;
-      if(setupMode==3) wifiCfgInit();   // avvia il servizio BLE solo quando serve davvero
+      setupMode=(setupMode+1)%NUM_SETUP; stArm=0;
       break;
     default: break;
   }
   render();
 }
 void handleTap(int x,int y){
+  if(page==PG_GAME){ gameTap(x,y); return; }
+  if(page==PG_TORCH){ torchTap(x,y); render(); return; }
   if(page==PG_DRAW){
     if(y>=H-PAL_H){ int sw=W/NPEN; int i=x/sw; if(i>=0&&i<NPEN) penIdx=i; render(); }
     return;
@@ -2633,37 +3635,12 @@ void handleTap(int x,int y){
     return;
   }
   if(page==PG_LORA){ loraTap(x,y); render(); return; }
-  if(page==PG_IR){
-    if((x-IR_CX)*(x-IR_CX)+(y-IR_CY)*(y-IR_CY) < IR_CR*IR_CR){
-      irState = irMode ? "accensione..." : "spegnimento..."; render();
-      if(irMode) irTvOn(); else irTvOff();
-      irState="codici inviati"; irMsg=millis();
-    }
-    render(); return;
-  }
-  if(page==PG_CRONO){ cronoAcc=0; if(cronoRun) cronoStart=millis(); render(); return; }
-  if(page==PG_MOUSE){
-    mouseHold = !mouseHold;
-    if(!mouseHold) mouseCalibrate();   // ricalibra il centro quando si riprende
-    render(); return;
-  }
+  if(page==PG_IR){ irTap(x,y); render(); return; }
+  if(page==PG_CRONO){ cronoTap(x,y); render(); return; }
+  if(page==PG_MOUSE){ mouseTap(x,y); render(); return; }
   if(page==PG_GPS){ gpsTap(); render(); return; }
-  if(page==PG_WEATHER){ wxView=(wxView+1)%2; render(); return; }
-  if(page==PG_SETUP){
-    if(setupMode==0){               // ORA
-      if(hit(setHm,x,y)) shiftTime(-3600);
-      else if(hit(setHp,x,y)) shiftTime(3600);
-      else if(hit(setMm,x,y)) shiftTime(-60);
-      else if(hit(setMp,x,y)) shiftTime(60);
-      else if(hit(setNtp,x,y)) ntpSyncUI();
-    } else if(setupMode==2){        // RISPARMIO
-      if(hit(scrMinus,x,y)) scrIdx=(scrIdx+NUM_SCR-1)%NUM_SCR;
-      else if(hit(scrPlus,x,y)) scrIdx=(scrIdx+1)%NUM_SCR;
-    } else if(setupMode==3){        // WIFI: tocco = dimentica la rete salvata
-      wifiCredsForget();
-    }                               // setupMode 1 (BATTERIA) = sola lettura
-    render(); return;
-  }
+  if(page==PG_WEATHER){ wxTriedAt=millis(); weatherFetch(); render(); return; }   // tocco = aggiorna ora
+  if(page==PG_SETUP){ setupTap(x,y); render(); return; }
 }
 
 // ================= APP ANDROID "Nesso N1" (servizio BLE di controllo) ==========
@@ -2811,24 +3788,43 @@ void appCmd(String line){
     appEvt(String("wx\t") + (ok ? "ok" : "fail") + "\t" + wxState);
     if (page == PG_WEATHER) render();
   }
-  else if (c == "wxset" && n >= 8){   // meteo calcolato dal telefono (Open-Meteo): niente WiFi ne' chiave
+  else if (c == "wxset" && n >= 8){   // meteo dal telefono (Open-Meteo): niente WiFi sul Nesso
     wxTemp = f[1].toFloat(); wxFeels = f[2].toFloat(); wxHum = f[3].toFloat();
     wxPress = f[4].toFloat(); wxWindSpd = f[5].toFloat();
     wxCat = constrain((int)f[6].toInt(), 0, (int)WX_OTHER); wxDesc = f[7];
-    wxHaveData = true; wxUpdated = millis(); wxState = "dal telefono";
+    // campi in piu' (app 1.2): codice WMO, giorno/notte, direzione del vento, alba, tramonto
+    wxCode = n >= 9 ? f[8].toInt() : catToWmo(wxCat);
+    wxIsDay = n >= 10 ? f[9] != "0" : true;
+    wxWindDir = n >= 11 ? f[10].toFloat() : -1;
+    if (n >= 13){ wxSunrise = f[11].toInt(); wxSunset = f[12].toInt(); }
+    wxHaveData = true; wxUpdated = millis(); wxUpdatedAt = time(nullptr); wxSource = "telefono"; wxState = "dal telefono";
     appEvt("ok\twxset");
     if (page == PG_WEATHER) render();
   }
-  else if (c == "wxfc" && n >= 2){
-    int k = constrain((int)f[1].toInt(), 0, WX_FC_N);
-    int got = 0;
-    for (int i = 0; i < k && 2 + i * 3 + 2 < n; i++){
-      wxFcTime[i] = (uint32_t)f[2 + i * 3].toInt();
-      wxFcTemp[i] = f[3 + i * 3].toFloat();
-      wxFcCat[i]  = constrain((int)f[4 + i * 3].toInt(), 0, (int)WX_OTHER);
-      got++;
+  else if (c == "wxh" && n >= 3){     // ore: wxh inizio n (epoch temp pioggia% codice) x n
+    int st = constrain((int)f[1].toInt(), 0, WX_HN - 1), k = f[2].toInt();
+    for (int i = 0; i < k && st + i < WX_HN && 3 + i * 4 + 3 < n + 0 + 1; i++){
+      int b = 3 + i * 4; if (b + 3 >= n) break;
+      wxHTime[st + i] = f[b].toInt(); wxHTemp[st + i] = f[b + 1].toFloat(); wxHRain[st + i] = f[b + 2].toInt(); wxHCode[st + i] = f[b + 3].toInt();
+      wxHCount = max(wxHCount * (st > 0), st + i + 1);
     }
-    wxFcCount = got;
+    if (page == PG_WEATHER) render();
+  }
+  else if (c == "wxd" && n >= 3){     // giorni: wxd inizio n (epoch codice max min pioggia%) x n
+    int st = constrain((int)f[1].toInt(), 0, WX_DN - 1), k = f[2].toInt();
+    for (int i = 0; i < k && st + i < WX_DN; i++){
+      int b = 3 + i * 5; if (b + 4 >= n) break;
+      wxDTime[st + i] = f[b].toInt(); wxDCode[st + i] = f[b + 1].toInt(); wxDMax[st + i] = f[b + 2].toFloat(); wxDMin[st + i] = f[b + 3].toFloat(); wxDRain[st + i] = f[b + 4].toInt();
+      wxDCount = max(wxDCount * (st > 0), st + i + 1);
+    }
+    if (page == PG_WEATHER) render();
+  }
+  else if (c == "wxfc" && n >= 2){    // vecchio formato (app 1.0/1.1): ogni 3 ore, categoria
+    int k = constrain((int)f[1].toInt(), 0, WX_HN); wxHCount = 0;
+    for (int i = 0; i < k && 2 + i * 3 + 2 < n; i++){
+      wxHTime[i] = f[2 + i * 3].toInt(); wxHTemp[i] = f[3 + i * 3].toFloat(); wxHRain[i] = 0;
+      wxHCode[i] = catToWmo(f[4 + i * 3].toInt()); wxHCount = i + 1;
+    }
     appEvt("ok\twxfc");
     if (page == PG_WEATHER) render();
   }
@@ -3025,6 +4021,12 @@ void setup(){
   meshLoadCfg(); meshIdentity();           // Meshtastic: preset, canali, node id e nome
   rotLoad();                               // verso dell'accelerometro per la rotazione automatica
   wptLoad();                               // punto di ritorno della pagina GPS
+  irLoadBrand(); irNumInit();              // telecomando: marca della TV salvata
+  torchLoad();                             // torcia: modo, colore ed effetto salvati
+  gameLoad();                              // record dei giochi
+  mouseLoadPrefs();                        // mouse: sensibilita' e vista
+  setupLoadPrefs();                        // volume e pagina all'accensione
+  page = startPage;
   // BLE sempre attivo dal boot (prima partiva solo entrando in MOUSE o in
   // SETUP>WIFI, quindi il dispositivo non appariva finche' non ci navigavi):
   // cosi' e' visibile come "Nesso N1" subito all'accensione, sia per il mouse
@@ -3043,11 +4045,13 @@ void loop(){
   M5.update();
   companionPollSerial();   // dati dal PC (Desktop Companion): letti sempre, su qualsiasi pagina
   appCtlPoll();            // comandi dall'app Android via BLE (anche a schermo spento)
+  cronoPoll();             // timer e pomodoro contano su tutte le pagine (e suonano)
   // batteria: leggo il fuel gauge solo ogni 2 s. L'I2C continuo ad ogni loop
   // disturbava la lettura dei pulsanti (anch'essi su I2C) -> falsi KEY1.
   static uint32_t lastBatt=0;
   if(gLevel<0 || millis()-lastBatt>2000){
     lastBatt=millis(); gLevel=M5.Power.getBatteryLevel(); gChg=((int)M5.Power.isCharging())>0;
+    batteryLog();                         // storico per il grafico della pagina SETUP
   }
 
   // --- input + risparmio schermo ---
@@ -3058,6 +4062,8 @@ void loop(){
   bool down = M5.Touch.getCount()>0; auto t=M5.Touch.getDetail();
   int tx=t.x, ty=t.y;
   if(btnA || btnB || down) lastActivity=millis();
+  // sveglia del timer/pomodoro: il primo tasto o tocco la ferma e basta
+  if(alarmOn && (btnA || btnB || (down && !touchPrev))){ alarmStop(); touchPrev = down; render(); return; }
 
   if(!screenOn){                          // schermo spento: il primo input riaccende e basta
     if(btnA || btnB || down) wakeScreen();
@@ -3068,15 +4074,20 @@ void loop(){
   }
   uint32_t scrTo = SCR_TIMEOUTS[scrIdx];
   bool compLive = page==PG_COMP && (companionPcConnected() || companionPhoneLive());   // il companion resta acceso col PC collegato
-  if(scrTo>0 && page!=PG_TORCH && page!=PG_GAME && !compLive && millis()-lastActivity>scrTo){ sleepScreen(); return; }
+  if(scrTo>0 && page!=PG_TORCH && page!=PG_GAME && !compLive && !alarmOn && millis()-lastActivity>scrTo){ sleepScreen(); return; }
 
   if(millis()-lastBlink>800){ lastBlink=millis(); ledOn=!ledOn; setLed(ledOn); }
 
   if(btnA){ page=(page+1)%PG_COUNT; onEnter(); }   // KEY1 scorre le pagine
   if(page==PG_COMP) companionKey(k2.state);        // COMPANION: KEY2 breve/lungo come il tasto del robot
+  else if(page==PG_MOUSE) mouseKey(k2.state);      // MOUSE: KEY2 e' il tasto sinistro (premi/rilascia)
   else if(btnB){ key2Action(); }                   // KEY2 azione della pagina
 
   if(down && !touchPrev) handleTap(tx,ty);
+  if(page==PG_IR) irHold(down, tx, ty);   // VOL/CH tenuti premuti si ripetono
+  if(page==PG_TORCH) torchTouch(down, tx, ty);   // slider del colore trascinabili
+  if(page==PG_GAME) gameTouch(down, tx, ty);      // serpente: trascinamento
+  if(page==PG_MOUSE) mouseTouch(down, tx, ty);    // touchpad
   // disegno continuo
   if(page==PG_DRAW && down && ty>=BAR_H && ty<H-PAL_H){
     if(lastDX<0){ lastDX=tx; lastDY=ty; }
@@ -3094,16 +4105,17 @@ void loop(){
   handleGpsRx();   // NMEA: una volta acceso il GPS (pagina GPS o METEO) lo leggo sempre, cosi' il viaggio continua a contare
 
   wifiPoll();                               // scansioni WiFi asincrone (lista e misura)
+  weatherAutoPoll();                        // METEO: dati vecchi -> aggiorno da solo via WiFi
 
   if(page==PG_IR && irMsg && millis()-irMsg>1500){ irMsg=0; irState="pronto"; }
 
   // air-mouse: aggiorno il movimento ad ogni giro di loop (non solo al refresh
   // schermo) cosi' il puntatore resta fluido anche col display a 120 ms.
-  if(page==PG_MOUSE) mouseUpdate();
+  if(page==PG_MOUSE && mouseView==MV_AIR) mouseUpdate();   // il polso muove il cursore solo nella vista AIR MOUSE
 
   // refresh: il gioco e il mouse girano piu' veloci (~25 fps), le altre pagine ogni 120 ms
   autoRotate(false);   // se il Nesso viene capovolto, gira lo schermo
   static uint32_t lr=0, lg=0;
-  if(page==PG_COMP || page==PG_GAME || page==PG_MOUSE || (page==PG_WEATHER && wxHaveData && wxView==0)){ if(millis()-lg>40){ lg=millis(); render(); } }
+  if(page==PG_COMP || page==PG_GAME || page==PG_MOUSE || page==PG_TORCH || (page==PG_CRONO && (alarmOn || (cronoRun && cronoView==CV_SW))) || (page==PG_WEATHER && wxHaveData && wxView==0)){ if(millis()-lg>40){ lg=millis(); render(); } }
   else if(millis()-lr>120){ lr=millis(); render(); }
 }

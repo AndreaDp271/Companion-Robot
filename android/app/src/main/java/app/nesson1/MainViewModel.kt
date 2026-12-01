@@ -191,9 +191,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private fun sendWeather(w: PhoneWeather) {
         fun n(v: Double) = String.format(Locale.US, "%.1f", v)
         ble.send("loc", String.format(Locale.US, "%.5f", w.lat), String.format(Locale.US, "%.5f", w.lon))
-        ble.send("wxset", n(w.temp), n(w.feels), n(w.hum), n(w.press), n(w.wind), w.fwCat.toString(), w.description)
-        val fc = w.forecast.flatMap { (t, temp, code) -> listOf(t.toString(), n(temp), Weather.fwCat(code).toString()) }
-        ble.send("wxfc", w.forecast.size.toString(), *fc.toTypedArray())
+        ble.send("wxset", n(w.temp), n(w.feels), n(w.hum), n(w.press), n(w.wind), w.fwCat.toString(), w.description,
+            w.code.toString(), if (w.isDay) "1" else "0", n(w.windDir), w.sunrise.toString(), w.sunset.toString())
+        // il firmware divide i comandi in max 20 campi: ore a gruppi di 4, giorni a gruppi di 3
+        w.hours.chunked(4).forEachIndexed { k, part ->
+            ble.send("wxh", (k * 4).toString(), part.size.toString(),
+                *part.flatMap { listOf(it.time.toString(), n(it.temp), it.rain.toString(), it.code.toString()) }.toTypedArray())
+        }
+        w.days.chunked(3).forEachIndexed { k, part ->
+            ble.send("wxd", (k * 3).toString(), part.size.toString(),
+                *part.flatMap { listOf(it.time.toString(), it.code.toString(), n(it.max), n(it.min), it.rain.toString()) }.toTypedArray())
+        }
         ble.send("comp", "W ${w.companionKind} ${Math.round(w.temp)}")
     }
 

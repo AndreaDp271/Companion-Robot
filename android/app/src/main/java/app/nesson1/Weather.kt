@@ -17,6 +17,9 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
+import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.intOrNull
 import java.net.HttpURLConnection
 import java.net.URL
 import java.time.LocalDate
@@ -25,13 +28,20 @@ import java.util.Locale
 import kotlin.coroutines.resume
 
 /** Meteo calcolato sul telefono con Open-Meteo (gratis, senza chiave) e mandato al Nesso. */
+data class WxHour(val time: Long, val temp: Double, val rain: Int, val code: Int)
+data class WxDay(val time: Long, val code: Int, val max: Double, val min: Double, val rain: Int)
+
 data class PhoneWeather(
     val lat: Double, val lon: Double,
-    val temp: Double, val feels: Double, val hum: Double, val press: Double, val wind: Double,
-    val code: Int, val isDay: Boolean,
-    /** prossime ore, ogni 3 ore: epoch, temperatura, codice WMO */
-    val forecast: List<Triple<Long, Double, Int>>,
+    val temp: Double, val feels: Double, val hum: Double, val press: Double, val wind: Double, val windDir: Double,
+    val code: Int, val isDay: Boolean, val sunrise: Long, val sunset: Long,
+    /** prossime 12 ore */
+    val hours: List<WxHour>,
+    /** prossimi 5 giorni */
+    val days: List<WxDay>,
 ) {
+    /** per la scheda Meteo: una previsione ogni 3 ore (epoch, temperatura, codice WMO) */
+    val forecast get() = hours.filterIndexed { i, _ -> i % 3 == 0 }.map { Triple(it.time, it.temp, it.code) }
     /** Categoria del firmware: WX_CLEAR, WX_CLOUDS, WX_RAIN, WX_STORM, WX_SNOW, WX_FOG, WX_OTHER */
     val fwCat get() = Weather.fwCat(code)
     val description get() = Weather.describe(code)
@@ -46,8 +56,10 @@ object Weather {
         val url = String.format(
             Locale.US,
             "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f" +
-                "&current=temperature_2m,apparent_temperature,relative_humidity_2m,pressure_msl,wind_speed_10m,weather_code,is_day" +
-                "&hourly=temperature_2m,weather_code&forecast_hours=16&timeformat=unixtime&timezone=auto",
+                "&current=temperature_2m,apparent_temperature,relative_humidity_2m,pressure_msl,wind_speed_10m,wind_direction_10m,weather_code,is_day" +
+                "&hourly=temperature_2m,precipitation_probability,weather_code&forecast_hours=14" +
+                "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,sunrise,sunset&forecast_days=5" +
+                "&timeformat=unixtime&timezone=auto",
             lat, lon,
         )
         val conn = URL(url).openConnection() as HttpURLConnection
@@ -60,18 +72,26 @@ object Weather {
         val root = json.parseToJsonElement(body).jsonObject
         val cur = root["current"]!!.jsonObject
         val hourly = root["hourly"]!!.jsonObject
-        val times = hourly["time"]!!.jsonArray.map { it.jsonPrimitive.long }
-        val temps = hourly["temperature_2m"]!!.jsonArray.map { it.jsonPrimitive.double }
-        val codes = hourly["weather_code"]!!.jsonArray.map { it.jsonPrimitive.int }
+        val daily = root["daily"]!!.jsonObject
+        fun JsonObject.longs(k: String) = this[k]!!.jsonArray.map { it.jsonPrimitive.longOrNull ?: 0L }
+        fun JsonObject.dbls(k: String) = this[k]!!.jsonArray.map { it.jsonPrimitive.doubleOrNull ?: 0.0 }
+        fun JsonObject.ints(k: String) = this[k]!!.jsonArray.map { it.jsonPrimitive.intOrNull ?: 0 }
         val now = System.currentTimeMillis() / 1000
-        val fc = times.indices.filter { times[it] > now }.filterIndexed { i, _ -> i % 3 == 0 }.take(5)
-            .map { Triple(times[it], temps[it], codes[it]) }
+        val ht = hourly.longs("time"); val htemp = hourly.dbls("temperature_2m")
+        val hrain = hourly.ints("precipitation_probability"); val hcode = hourly.ints("weather_code")
+        val hours = ht.indices.filter { ht[it] + 3600 > now }.take(12).map { WxHour(ht[it], htemp[it], hrain[it], hcode[it]) }
+        val dt = daily.longs("time"); val dcode = daily.ints("weather_code")
+        val dmax = daily.dbls("temperature_2m_max"); val dmin = daily.dbls("temperature_2m_min")
+        val drain = daily.ints("precipitation_probability_max")
+        val days = dt.indices.map { WxDay(dt[it], dcode[it], dmax[it], dmin[it], drain[it]) }
         PhoneWeather(
             lat, lon,
             temp = cur.d("temperature_2m"), feels = cur.d("apparent_temperature"),
             hum = cur.d("relative_humidity_2m"), press = cur.d("pressure_msl"), wind = cur.d("wind_speed_10m"),
+            windDir = cur.d("wind_direction_10m"),
             code = cur["weather_code"]!!.jsonPrimitive.int, isDay = cur["is_day"]!!.jsonPrimitive.int == 1,
-            forecast = fc,
+            sunrise = daily.longs("sunrise").firstOrNull() ?: 0L, sunset = daily.longs("sunset").firstOrNull() ?: 0L,
+            hours = hours, days = days,
         )
     }
 
