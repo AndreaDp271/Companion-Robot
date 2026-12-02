@@ -12,7 +12,8 @@
  *                 KEY2 breve = vista (occhi/consumi/orologio), lungo = aggiorna o installa l'app
  *                 github.com/AndreaDp271/Companion-Robot  (vedi Companion.ino)
  *    1) DISEGNO : lavagna a dito, tavolozza colori. KEY2 = pulisci
- *    2) BOLLA   : livella a bolla / inclinometro. KEY2 = cambia modo
+ *    2) BOLLA   : KEY2 = vista: BOLLA (taratura salvata), LIVELLA A TUBO (gradi, %, mm/m),
+ *                 INCLINOMETRO (zero, blocca, massimo), VIBRAZIONI (grafico e picco)
  *    3) WIFI    : KEY2 = vista: RETI (tocco = dettagli/misura), CANALI (canale consigliato),
  *                 MISURA (segnale dal vivo di una rete), CONNESSIONE (IP, ping, DNS, internet)
  *    4) LORA    : nodo Meshtastic EU_868 (default MediumFast). KEY2 = vista: CHAT (INVIA = frasi pronte),
@@ -67,7 +68,7 @@
 #define OWM_API_KEY ""
 #endif
 #define TZ_INFO    "CET-1CEST,M3.5.0,M10.5.0/3"   // ora legale Italia
-#define FW_VERSION "1.7.0"   // riportata all'app Android "Nesso N1" (servizio BLE di controllo)
+#define FW_VERSION "1.8.0"   // riportata all'app Android "Nesso N1" (servizio BLE di controllo)
 
 #include <M5Unified.h>
 #include <WiFi.h>
@@ -84,6 +85,7 @@
 #include "mbedtls/aes.h"      // decifra/cifra i pacchetti Meshtastic (AES-CTR)
 #include "mbedtls/base64.h"   // chiavi dei canali Meshtastic aggiunti dall'app
 #include "esp_mac.h"          // node id Meshtastic dal MAC
+#include "esp_partition.h"    // mappa dei comuni nella partizione dati (GPS > COMUNE)
 #include "ping/ping_sock.h"   // ping del router/internet (pagina WIFI > CONNESSIONE)
 #include "lwip/ip_addr.h"
 // air-mouse: mouse BLE HID scritto direttamente su NimBLE-Arduino. La libreria
@@ -144,6 +146,7 @@ const char* TITLE[] = { "COMPANION", "DISEGNO", "BOLLA", "WIFI", "LORA", "IR", "
 // ---- stato globali ----
 bool touchPrev = false;
 int  gLevel = -1; bool gChg = false;
+bool gUsb = false;   // alimentato da USB (in carica o carica completa)
 uint32_t lastBlink = 0; bool ledOn = false;
 void setLed(bool on){ M5.getIOExpander(1).digitalWrite(7, on ? false : true); }
 
@@ -622,11 +625,11 @@ TinyGPSCustom gsaVdopP(gps, "GPGSA", 17), gsaVdopN(gps, "GNGSA", 17);
 bool     gpsReady = false;
 uint32_t gpsLastChar = 0;    // millis() dell'ultimo byte ricevuto -> "modulo collegato?"
 uint32_t gpsCharCount = 0;
-enum { GV_STAT, GV_SKY, GV_POS, GV_TRIP, GV_HOME };   // viste della pagina GPS (KEY2)
+enum { GV_STAT, GV_SKY, GV_POS, GV_PLACE, GV_TRIP, GV_HOME };   // viste della pagina GPS (KEY2)
 int      gpsView = GV_STAT;
-const int GPS_VIEWS = 5;
+const int GPS_VIEWS = 6;
 uint32_t gpsStreamUntil = 0;   // fino a quando mandare la posizione all'app (comando "gps")
-const char* GPS_VIEW_NAME[] = { "STATO", "CIELO", "POSIZIONE", "VIAGGIO", "TORNA AL PUNTO" };
+const char* GPS_VIEW_NAME[] = { "STATO", "CIELO", "POSIZIONE", "COMUNE", "VIAGGIO", "TORNA AL PUNTO" };
 
 // ---- satelliti in vista (frasi GSV) e usati nel fix (frasi GSA) ----
 // TinyGPS++ non da' l'elenco dei satelliti: leggo io le righe NMEA mentre passano
@@ -634,7 +637,7 @@ const char* GPS_VIEW_NAME[] = { "STATO", "CIELO", "POSIZIONE", "VIAGGIO", "TORNA
 #define MAX_SATS 40
 struct GSat { uint8_t sys; uint8_t prn; int8_t el; int16_t az; int8_t snr; bool used; uint32_t seen; };
 GSat gSats[MAX_SATS]; int gSatN = 0;
-uint8_t  gUsed[24]; int gUsedN = 0; uint32_t gUsedAt = 0;   // PRN usati (GSA, anche piu' frasi di fila)
+uint16_t gUsed[24]; int gUsedN = 0; uint32_t gUsedAt = 0;   // PRN usati (GSA, anche piu' frasi di fila)
 char     nmeaBuf[100]; int nmeaLen = 0;
 const char* SYS_NAME[] = { "GPS", "GLONASS", "Galileo", "BeiDou", "altro" };
 const uint16_t SYS_COL[] = { 0x5DDF, 0xFD20, 0x87F0, 0xF81F, 0xBDF7 };
@@ -679,17 +682,22 @@ void nmeaLine(char* line){   // line = "GPGSV,3,1,11,..." (checksum gia' verific
   } else if (!strncmp(type, "GSA", 3)){
     if (millis() - gUsedAt > 600) gUsedN = 0;   // nuova raffica di GSA (una al secondo)
     gUsedAt = millis();
+    // costellazione: campo 18 (NMEA 4.1: 1 GPS, 2 GLONASS, 3 Galileo, 4 BeiDou) o, se manca, dal talker
+    int sys = nmeaSys(line);
+    if (n > 18 && *f[18]){ int id = atoi(f[18]); sys = id == 1 ? 0 : id == 2 ? 1 : id == 3 ? 2 : id == 4 ? 3 : 4; }
     for (int k = 3; k <= 14 && k < n; k++){
       int prn = atoi(f[k]);
-      if (prn > 0 && gUsedN < 24) gUsed[gUsedN++] = prn;
+      if (prn > 0 && gUsedN < 24) gUsed[gUsedN++] = (uint16_t)(sys << 8 | prn);
     }
   }
 }
+uint32_t nmeaEchoUntil = 0;   // #nmea: copia le frasi grezze sulla seriale per qualche secondo
 void nmeaFeed(char c){
   if (c == '$'){ nmeaLen = 0; return; }
   if (c == '\r') return;
   if (c == '\n'){
     nmeaBuf[nmeaLen] = 0;
+    if (nmeaEchoUntil && millis() < nmeaEchoUntil) Serial.printf("$%s\n", nmeaBuf);
     char* star = strchr(nmeaBuf, '*');
     if (star && nmeaLen > 3){
       uint8_t cs = 0; for (char* p = nmeaBuf; p < star; p++) cs ^= (uint8_t)*p;
@@ -699,9 +707,9 @@ void nmeaFeed(char c){
   }
   if (nmeaLen < (int)sizeof(nmeaBuf) - 1) nmeaBuf[nmeaLen++] = c; else nmeaLen = 0;
 }
-bool satUsed(int prn){
+bool satUsed(int sys, int prn){   // sys 4 = sconosciuta: basta il numero
   if (millis() - gUsedAt > 3000) return false;
-  for (int i = 0; i < gUsedN; i++) if (gUsed[i] == prn) return true;
+  for (int i = 0; i < gUsedN; i++) if ((gUsed[i] & 0xFF) == prn && ((gUsed[i] >> 8) == sys || (gUsed[i] >> 8) == 4 || sys == 4)) return true;
   return false;
 }
 void satPrune(){   // via i satelliti non piu' annunciati da 8 s
@@ -709,7 +717,8 @@ void satPrune(){   // via i satelliti non piu' annunciati da 8 s
   for (int i = 0; i < gSatN; i++) if (millis() - gSats[i].seen < 8000) gSats[j++] = gSats[i];
   gSatN = j;
 }
-int satUsedCount(){ int c = 0; for (int i = 0; i < gSatN; i++) if (satUsed(gSats[i].prn)) c++; return c; }
+int satHeardCount(){ int c = 0; for (int i = 0; i < gSatN; i++) if (gSats[i].snr > 0) c++; return c; }   // con segnale
+int satUsedCount(){ int c = 0; for (int i = 0; i < gSatN; i++) if (satUsed(gSats[i].sys, gSats[i].prn)) c++; return c; }
 
 // ---- viaggio (contachilometri) ----
 // Sommo la distanza tra un fix e il successivo solo se il fix e' buono (HDOP < 5)
@@ -752,15 +761,93 @@ void wptSet(bool ok, double la, double lo){
   wptOk = ok; wptLat = la; wptLon = lo;
 }
 
+// ---- avvio rapido: ultima posizione salvata + ora -> modulo GPS ----
+// Il modulo non ha la batteria tampone: a ogni accensione riparte "a freddo".
+// Salvo l'ultima posizione buona in flash e all'avvio gliela mando con l'ora
+// (messaggio CASIC AID-INI dei moduli AT6558/AT6668): sa gia' dove cercare.
+bool   lastOk = false; double lastLat = 0, lastLon = 0, lastAlt = 0; uint32_t lastSavedAt = 0;
+const char* gpsAidState = "";
+void gpsLastLoad(){
+  wptPrefs.begin("gps", true);
+  lastOk = wptPrefs.getBool("lok", false);
+  lastLat = wptPrefs.getDouble("llat", 0); lastLon = wptPrefs.getDouble("llon", 0); lastAlt = wptPrefs.getDouble("lalt", 0);
+  wptPrefs.end();
+}
+void gpsLastSave(){   // dal loop: fix buono -> salvo ogni 10 min o dopo 1 km (poche scritture in flash)
+  if (!gps.location.isValid() || gps.location.age() > 2000) return;
+  if (gps.hdop.isValid() && gps.hdop.hdop() > 3.0) return;
+  double la = gps.location.lat(), lo = gps.location.lng();
+  bool far = !lastOk || TinyGPSPlus::distanceBetween(la, lo, lastLat, lastLon) > 1000;
+  if (!far && lastSavedAt && millis() - lastSavedAt < 600000UL) return;
+  if (!far && !lastSavedAt && lastOk && TinyGPSPlus::distanceBetween(la, lo, lastLat, lastLon) < 200){ lastSavedAt = millis(); return; }
+  lastOk = true; lastLat = la; lastLon = lo; lastAlt = gps.altitude.isValid() ? gps.altitude.meters() : 0; lastSavedAt = millis();
+  wptPrefs.begin("gps", false);
+  wptPrefs.putBool("lok", true); wptPrefs.putDouble("llat", lastLat); wptPrefs.putDouble("llon", lastLon); wptPrefs.putDouble("lalt", lastAlt);
+  wptPrefs.end();
+}
+void casicSend(uint8_t cls, uint8_t id, const uint8_t* pl, uint16_t len){
+  uint8_t h[6] = { 0xBA, 0xCE, (uint8_t)(len & 0xFF), (uint8_t)(len >> 8), cls, id };
+  uint32_t ck = ((uint32_t)id << 24) + ((uint32_t)cls << 16) + len;
+  for (uint16_t i = 0; i + 3 < len; i += 4) ck += (uint32_t)pl[i] | ((uint32_t)pl[i+1] << 8) | ((uint32_t)pl[i+2] << 16) | ((uint32_t)pl[i+3] << 24);
+  uint8_t c[4] = { (uint8_t)ck, (uint8_t)(ck >> 8), (uint8_t)(ck >> 16), (uint8_t)(ck >> 24) };
+  gpsSerial.write(h, 6); gpsSerial.write(pl, len); gpsSerial.write(c, 4);
+}
+void gpsAid(){
+  if (!gpsReady) return;
+  time_t now = time(nullptr);
+  bool tOk = now > 1700000000;
+  if (!lastOk && !tOk){ gpsAidState = "nessun dato salvato"; return; }
+  uint8_t pl[56]; memset(pl, 0, sizeof(pl));
+  double la = lastLat, lo = lastLon, al = lastAlt, tow = 0; uint16_t wn = 0;
+  if (tOk){ uint32_t g = (uint32_t)(now - 315964800L + 18); wn = g / 604800UL; tow = g % 604800UL; }   // GPS = UTC + 18 s
+  float fb = 0, pAcc = 10000, tAcc = 3, fAcc = 0;
+  memcpy(pl + 0, &la, 8); memcpy(pl + 8, &lo, 8); memcpy(pl + 16, &al, 8); memcpy(pl + 24, &tow, 8);
+  memcpy(pl + 32, &fb, 4); memcpy(pl + 36, &pAcc, 4); memcpy(pl + 40, &tAcc, 4); memcpy(pl + 44, &fAcc, 4);
+  memcpy(pl + 52, &wn, 2);
+  pl[54] = 0;                                                     // sorgente dell'ora
+  pl[55] = (lastOk ? 0x01 | 0x20 : 0) | (tOk ? 0x02 : 0);         // posizione (lat/lon) e/o ora valide
+  casicSend(0x0B, 0x01, pl, sizeof(pl));
+  gpsAidState = lastOk && tOk ? "avvio rapido: posizione+ora" : lastOk ? "avvio rapido: posizione" : "avvio rapido: ora";
+}
+
+uint32_t gpsAidAt = 0;   // aiuto da mandare dopo il riavvio del modulo
+// l'ora arriva dopo (telefono/NTP/RTC) e non ho ancora il fix: rimando l'aiuto con l'ora
+void gpsAidRetry(){
+  if (gpsAidAt && millis() > gpsAidAt){ gpsAidAt = 0; gpsAid(); }
+  static bool done = false;
+  if (done || !gpsReady || gps.location.isValid()) return;
+  if (time(nullptr) > 1700000000 && strstr(gpsAidState, "ora") == nullptr){ gpsAid(); done = true; }
+}
+// riavvio del modulo GPS (comando CASIC $PCAS10): 0 caldo, 1 tiepido, 2 freddo, 3 di fabbrica
+void gpsReset(int mode){
+  if (!gpsReady) return;
+  char b[16]; snprintf(b, sizeof(b), "PCAS10,%d", constrain(mode, 0, 3));
+  uint8_t cs = 0; for (char* q = b; *q; q++) cs ^= (uint8_t)*q;
+  char out[24]; snprintf(out, sizeof(out), "$%s*%02X\r\n", b, cs);
+  gpsSerial.print(out);
+  satPrune(); gSatN = 0; gUsedN = 0;
+  gpsAidAt = millis() + 1500;
+}
 void gpsInit(){
   if (gpsReady) return;
+  gpsSerial.setRxBufferSize(2048);   // ~2 s di NMEA: se il loop si ferma un attimo non perdo le frasi del fix
   gpsSerial.begin(GPS_BAUD, SERIAL_8N1, GPS_RX_PIN, GPS_TX_PIN);
   gpsReady = true;
+  gpsLastLoad(); delay(50); gpsAid();   // aiuto al modulo per il primo fix
+}
+// risposte binarie CASIC: ACK-ACK (05 01) / ACK-NAK (05 00) con classe e id del messaggio confermato
+uint8_t  csWin[8]; int csN = 0;
+char     casicLast[40] = "nessuna risposta";
+void casicSniff(uint8_t b){
+  if (csN < 8) csWin[csN++] = b; else { memmove(csWin, csWin + 1, 7); csWin[7] = b; }
+  if (csN == 8 && csWin[0] == 0xBA && csWin[1] == 0xCE && csWin[4] == 0x05)
+    snprintf(casicLast, sizeof(casicLast), "%s %02X-%02X dopo %lus", csWin[5] ? "ACK" : "NAK", csWin[6], csWin[7], (unsigned long)(millis() / 1000));
 }
 void handleGpsRx(){
   if (!gpsReady) return;
   while (gpsSerial.available()){
     char c = gpsSerial.read();
+    casicSniff((uint8_t)c);
     nmeaFeed(c);
     if (gps.encode(c) && gps.location.isUpdated()) tripUpdate();
     gpsLastChar = millis(); gpsCharCount++;
@@ -1387,71 +1474,178 @@ void renderDraw(){   // canvas e' persistente: ridisegno solo barra + tavolozza
   }
   canvas.pushSprite(0,0);
 }
-void renderLevel(){
-  canvas.fillSprite(COL_BG); statusBar();
-  float ax=0,ay=0,az=0; M5.Imu.update(); M5.Imu.getAccelData(&ax,&ay,&az);
-  // smoothing (media esponenziale) per ridurre il tremolio
-  sAx = sAx*0.82f + ax*0.18f; sAy = sAy*0.82f + ay*0.18f; sAz = sAz*0.82f + az*0.18f;
+// ================= PAGINA BOLLA: BOLLA / TUBO / INCLINOMETRO / VIBRAZIONI =================
+// Assi dell'IMU nel Nesso in verticale: ax lungo lo schermo (alto-basso), ay di traverso.
+enum { LVL_BUBBLE, LVL_TUBE, LVL_INCL, LVL_VIB };
+const char* LVL_VIEW[] = { "BOLLA", "LIVELLA A TUBO", "INCLINOMETRO", "VIBRAZIONI" };
+float lvlCalX = 0, lvlCalY = 0;      // taratura della bolla (salvata): accelerazione "a piano"
+bool  lvlCal = false;
+float tubeZero = 0;                  // zero del tubo (gradi)
+bool  inclHold = false; float inclHeld = 0, inclMax = 0;
+uint32_t lvlArmAt = 0;               // doppio tocco
+bool  lvlWasLevel = false;           // per il bip quando va in bolla
+// vibrazioni: |a| - 1 g in milli-g, ~25 campioni al secondo
+#define VIB_N 100
+int16_t vibHist[VIB_N]; int vibN = 0; int vibPeak = 0;
+Preferences lvlPrefs;
+TBtn lbZero = { 4,  H - 40, 62, 28, "ZERO", 0x2A69 };
+TBtn lbHold = { 69, H - 40, 62, 28, "BLOCCA", 0x4208 };
+
+void levelLoad(){ lvlPrefs.begin("level", true); lvlCal = lvlPrefs.getBool("cal", false); lvlCalX = lvlPrefs.getFloat("x", 0); lvlCalY = lvlPrefs.getFloat("y", 0); lvlPrefs.end(); }
+void levelSaveCal(){ lvlPrefs.begin("level", false); lvlPrefs.putBool("cal", lvlCal); lvlPrefs.putFloat("x", lvlCalX); lvlPrefs.putFloat("y", lvlCalY); lvlPrefs.end(); }
+
+void levelSample(float& ax, float& ay, float& az){
+  float x = 0, y = 0, z = 0; M5.Imu.update(); M5.Imu.getAccelData(&x, &y, &z);
+  // media esponenziale: liscia ma non lenta (la pagina si ridisegna a 25 fps)
+  sAx = sAx * 0.80f + x * 0.20f; sAy = sAy * 0.80f + y * 0.20f; sAz = sAz * 0.80f + z * 0.20f;
   ax = sAx; ay = sAy; az = sAz;
+  float m = sqrtf(x * x + y * y + z * z);   // grezzo, per le vibrazioni
+  int mg = (int)fabsf((m - 1.0f) * 1000);
+  if (vibN == VIB_N){ memmove(vibHist, vibHist + 1, (VIB_N - 1) * 2); vibN--; }
+  vibHist[vibN++] = mg; if (mg > vibPeak) vibPeak = mg;
+}
+void levelBeep(bool level){ if (level && !lvlWasLevel) M5.Speaker.tone(2600, 40); lvlWasLevel = level; }
+bool levelDouble(){   // true al secondo tocco entro 1,5 s
+  if (lvlArmAt && millis() - lvlArmAt < 1500){ lvlArmAt = 0; return true; }
+  lvlArmAt = millis(); return false;
+}
 
+void renderLvlBubble(int y0, float ax, float ay, float az){
+  float cx_ = ax - (lvlCal ? lvlCalX : 0), cy_ = ay - (lvlCal ? lvlCalY : 0);
+  int cx = W/2, cy = y0 + 76, R = 58;
+  canvas.fillCircle(cx, cy, R + 3, 0x0841);
+  canvas.drawCircle(cx, cy, R, TFT_DARKGREY);
+  canvas.drawCircle(cx, cy, R * 2 / 3, 0x3186); canvas.drawCircle(cx, cy, R / 3, 0x3186);
+  canvas.drawLine(cx - R, cy, cx + R, cy, 0x3186); canvas.drawLine(cx, cy - R, cx, cy + R, 0x3186);
+  int bx = cx + (int)(cy_ * R * 1.6f), by = cy + (int)(cx_ * R * 1.6f);
+  float d = sqrtf((float)(bx - cx) * (bx - cx) + (by - cy) * (by - cy));
+  if (d > R - 11){ bx = cx + (bx - cx) * (R - 11) / d; by = cy + (by - cy) * (R - 11) / d; }   // resta dentro il cerchio
+  float angX = atan2f(cx_, az) * 57.2958f, angY = atan2f(cy_, az) * 57.2958f;
+  bool level = fabsf(angX) < 0.5f && fabsf(angY) < 0.5f;
+  levelBeep(level);
+  uint16_t bc = level ? TFT_GREEN : (d < R / 3 ? TFT_CYAN : TFT_ORANGE);
+  canvas.drawCircle(cx, cy, 12, 0x528A);
+  canvas.fillCircle(bx, by, 11, bc); canvas.drawCircle(bx, by, 11, TFT_WHITE);
+  canvas.setTextDatum(middle_center);
+  canvas.setTextFont(&fonts::Font2); canvas.setTextColor(level ? TFT_GREEN : TFT_WHITE, COL_BG);
+  canvas.drawString(level ? "IN BOLLA" : "inclina", cx, cy + R + 14);
+  canvas.setTextFont(&fonts::Font0); canvas.setTextColor(TFT_WHITE, COL_BG);
+  char b[32]; snprintf(b, sizeof(b), "%+.1f / %+.1f gradi", angX, angY); canvas.drawString(b, cx, cy + R + 30);
+  canvas.setTextColor(lvlCal ? TFT_ORANGE : COL_MUTED, COL_BG);
+  canvas.drawString(lvlCal ? "tarata: 2 tocchi=togli" : "2 tocchi: tara qui", cx, H - 10);
+}
+
+void renderLvlTube(int y0, float ax, float ay, float az){
+  float ang = atan2f(ax, sqrtf(ay * ay + az * az)) * 57.2958f - tubeZero;   // inclinazione lungo il Nesso
+  bool level = fabsf(ang) < 0.3f; levelBeep(level);
+  // tubo verticale a sinistra: 10 gradi = fondo scala
+  const int tx = 10, tw = 30, ty = y0 + 4, th = H - y0 - 30, mid = ty + th / 2;
+  canvas.fillRoundRect(tx, ty, tw, th, tw / 2, 0x0841); canvas.drawRoundRect(tx, ty, tw, th, tw / 2, TFT_DARKGREY);
+  canvas.drawFastHLine(tx - 4, mid - 14, tw + 8, 0x6B4D); canvas.drawFastHLine(tx - 4, mid + 14, tw + 8, 0x6B4D);
+  int off = (int)constrain(ang / 10.0f * (th / 2 - 16), -(th / 2 - 16), th / 2 - 16);
+  canvas.fillRoundRect(tx + 4, mid + off - 12, tw - 8, 24, 10, level ? TFT_GREEN : (fabsf(ang) < 2 ? TFT_CYAN : TFT_ORANGE));
+  // numeri a destra
+  int nx = tx + tw + 8 + (W - tx - tw - 8) / 2;
+  canvas.setTextDatum(middle_center);
+  canvas.setTextFont(&fonts::Font4); canvas.setTextColor(level ? TFT_GREEN : TFT_WHITE, COL_BG);
+  char b[24]; snprintf(b, sizeof(b), "%.1f", fabsf(ang)); canvas.drawString(b, nx, y0 + 24);
+  canvas.setTextFont(&fonts::Font0); canvas.setTextColor(COL_MUTED, COL_BG); canvas.drawString("gradi", nx, y0 + 42);
+  float pct = tanf(fabsf(ang) / 57.2958f) * 100;
+  canvas.setTextFont(&fonts::Font2); canvas.setTextColor(TFT_WHITE, COL_BG);
+  snprintf(b, sizeof(b), "%.1f %%", pct); canvas.drawString(b, nx, y0 + 66);
+  snprintf(b, sizeof(b), "%.0f mm/m", pct * 10); canvas.drawString(b, nx, y0 + 86);
+  canvas.setTextFont(&fonts::Font0); canvas.setTextColor(COL_MUTED, COL_BG); canvas.drawString("pendenza", nx, y0 + 102);
+  canvas.setTextColor(level ? TFT_GREEN : TFT_YELLOW, COL_BG);
+  if (level) canvas.drawString("A LIVELLO", nx, y0 + 130);
+  else { canvas.drawString("alza il lato", nx, y0 + 124); canvas.drawString(off < 0 ? "in basso" : "in alto", nx, y0 + 136); }
+  canvas.setTextColor(tubeZero != 0 ? TFT_ORANGE : COL_MUTED, COL_BG);
+  canvas.drawString(tubeZero != 0 ? "zero spostato" : "", nx, y0 + 160);
+  canvas.setTextColor(COL_MUTED, COL_BG); canvas.drawString("2 tocchi: zero / togli", W/2, H - 10);
+}
+
+void renderLvlIncl(int y0, float ax, float ay, float az){
+  float ang = atan2f(ay, sqrtf(ax * ax + az * az)) * 57.2958f;
+  lastAng = ang;
+  float shown = inclHold ? inclHeld : ang - (angTared ? angOffset : 0.0f);
+  if (!inclHold && fabsf(shown) > fabsf(inclMax)) inclMax = shown;
+  canvas.setTextDatum(middle_center);
+  canvas.setTextFont(&fonts::Font7); canvas.setTextSize(0.7f);
+  canvas.setTextColor(inclHold ? TFT_YELLOW : (fabsf(shown) < 0.5f ? TFT_GREEN : TFT_WHITE), COL_BG);
+  char nb[12]; snprintf(nb, sizeof(nb), "%.1f", fabsf(shown)); canvas.drawString(nb, W/2, y0 + 22);
+  canvas.setTextSize(1); canvas.setTextFont(&fonts::Font0); canvas.setTextColor(COL_MUTED, COL_BG);
+  char sb[32]; snprintf(sb, sizeof(sb), "gradi %s  max %.1f", shown < 0 ? "(-)" : "", fabsf(inclMax)); canvas.drawString(sb, W/2, y0 + 46);
+  int cx = W/2, cy = y0 + 136, R = 58;
+  canvas.drawLine(cx - R - 2, cy, cx + R + 2, cy, 0x3186);
+  for (int a = -90; a <= 90; a += 15){
+    float rad = a * 0.017453f; int len = (a % 45 == 0) ? 10 : 6;
+    canvas.drawLine(cx + (int)((R - len) * sinf(rad)), cy - (int)((R - len) * cosf(rad)), cx + (int)(R * sinf(rad)), cy - (int)(R * cosf(rad)), 0x6B4D);
+  }
+  float rr = constrain(shown, -90.0f, 90.0f), rad = rr * 0.017453f;
+  int ex = cx + (int)(R * sinf(rad)), ey = cy - (int)(R * cosf(rad));
+  uint16_t nc = inclHold ? TFT_YELLOW : (angTared ? TFT_ORANGE : TFT_GREEN);
+  canvas.drawWideLine(cx, cy, ex, ey, 3, nc); canvas.fillCircle(cx, cy, 4, TFT_WHITE);
+  lbZero.lbl = angTared ? "TOGLI 0" : "ZERO"; lbHold.lbl = inclHold ? "SBLOCCA" : "BLOCCA";
+  drawBtnC(lbZero, angTared ? TFT_ORANGE : lbZero.col); drawBtnC(lbHold, inclHold ? 0x8400 : lbHold.col);
+}
+
+void renderLvlVib(int y0){
+  int cur = vibN ? vibHist[vibN - 1] : 0;
+  // media degli ultimi 25 campioni (~1 s), meno ballerina del singolo valore
+  long s = 0; int k = min(vibN, 25); for (int i = vibN - k; i < vibN; i++) s += vibHist[i];
+  int avg = k ? s / k : 0;
+  uint16_t c = avg < 20 ? TFT_GREEN : avg < 80 ? TFT_YELLOW : TFT_RED;
+  canvas.setTextDatum(middle_center);
+  canvas.setTextFont(&fonts::Font4); canvas.setTextColor(c, COL_BG);
+  canvas.drawString(String(avg).c_str(), W/2, y0 + 16);
+  canvas.setTextFont(&fonts::Font0); canvas.setTextColor(COL_MUTED, COL_BG);
+  canvas.drawString("milli-g (media 1 s)", W/2, y0 + 34);
+  canvas.setTextColor(avg < 20 ? TFT_GREEN : avg < 80 ? TFT_YELLOW : TFT_RED, COL_BG);
+  canvas.drawString(avg < 20 ? "fermo" : avg < 80 ? "vibra un po'" : "vibra forte", W/2, y0 + 48);
+  // grafico
+  const int gx = 4, gw = W - 8, gy = y0 + 60, gh = 110;
+  canvas.drawRect(gx, gy, gw, gh, COL_LINE);
+  int scale = max(100, vibPeak);   // fondo scala: il picco (almeno 100 mg)
+  for (int i = 0; i < vibN; i++){
+    int x = gx + 1 + i * (gw - 3) / (VIB_N - 1);
+    int h = min(gh - 2, vibHist[i] * (gh - 2) / scale);
+    canvas.drawFastVLine(x, gy + gh - 1 - h, h, vibHist[i] < 20 ? TFT_GREEN : vibHist[i] < 80 ? TFT_YELLOW : TFT_RED);
+  }
+  char b[24]; snprintf(b, sizeof(b), "%d mg", vibPeak); wifiRow(gy + gh + 4, "picco", b, TFT_WHITE);
+  snprintf(b, sizeof(b), "%d mg", cur); wifiRow(gy + gh + 16, "adesso", b, COL_MUTED);
+  canvas.setTextDatum(middle_center); canvas.setTextColor(COL_MUTED, COL_BG); canvas.drawString("tocco: azzera il picco", W/2, H - 10);
+}
+
+void renderLevel(){
+  float ax, ay, az; levelSample(ax, ay, az);
+  canvas.fillSprite(COL_BG); statusBar();
   canvas.setTextFont(&fonts::Font0); canvas.setTextDatum(middle_center);
-  canvas.setTextColor(TFT_CYAN,COL_BG);
-  canvas.drawString(levelMode==0 ? "LIVELLA  (KEY2)" : "INCLINOMETRO (KEY2)", W/2, BAR_H+8);
-
-  if(levelMode==0){
-    // ---- bolla per piani orizzontali ----
-    int cx=W/2, cy=BAR_H+96, R=56;
-    canvas.fillCircle(cx,cy,R+3,0x0841);
-    canvas.drawCircle(cx,cy,R,TFT_DARKGREY);
-    canvas.drawCircle(cx,cy,R*2/3,0x3186);
-    canvas.drawCircle(cx,cy,R/3,0x3186);
-    canvas.drawLine(cx-R,cy,cx+R,cy,0x3186);
-    canvas.drawLine(cx,cy-R,cx,cy+R,0x3186);
-    int bx=cx+(int)(ay*R*1.6f), by=cy+(int)(ax*R*1.6f);
-    bx=constrain(bx,cx-R,cx+R); by=constrain(by,cy-R,cy+R);
-    float d=sqrtf((float)(bx-cx)*(bx-cx)+(by-cy)*(by-cy));
-    uint16_t bc = d<8?TFT_GREEN:(d<R/3?TFT_CYAN:TFT_ORANGE);
-    canvas.fillCircle(bx,by,11,bc); canvas.drawCircle(bx,by,11,TFT_WHITE);
-    canvas.drawCircle(cx,cy,12,0x528A);
-    float angX = atan2f(ax, az)*57.2958f;   // inclinazione asse corto
-    float angY = atan2f(ay, az)*57.2958f;    // inclinazione asse lungo
-    canvas.setTextColor(d<8?TFT_GREEN:TFT_WHITE, COL_BG);
-    canvas.drawString(d<8?"IN BOLLA":"inclina", cx, cy+R+16);
-    canvas.setTextColor(TFT_WHITE,COL_BG); char b[24];
-    sprintf(b,"X %+.1f   Y %+.1f", angX, angY);
-    canvas.drawString(b, cx, H-14);
-  } else {
-    // ---- inclinometro: angolo dell'asse lungo dall'orizzontale ----
-    float ang = atan2f(ay, sqrtf(ax*ax+az*az))*57.2958f;  // 0 = orizz, 90 = verticale
-    lastAng = ang;
-    float shown = ang - (angTared?angOffset:0.0f);
-    // numero grande
-    canvas.setTextFont(&fonts::Font4);
-    canvas.setTextColor(fabsf(shown)<0.5f?TFT_GREEN:TFT_WHITE, COL_BG);
-    char nb[12]; sprintf(nb,"%.1f", shown);
-    canvas.drawString(nb, W/2, BAR_H+34);
-    canvas.setTextFont(&fonts::Font0); canvas.setTextColor(TFT_DARKGREY,COL_BG);
-    canvas.drawString("gradi (90=verticale)", W/2, BAR_H+54);
-    // goniometro (semicerchio verso l'alto, 0 = su)
-    int cx=W/2, cy=BAR_H+150, R=56;
-    canvas.drawLine(cx-R-2,cy,cx+R+2,cy,0x3186);
-    for(int a=-90;a<=90;a+=15){
-      float rad=a*0.017453f; int len=(a%45==0)?10:6;
-      int x0=cx+(int)((R-len)*sinf(rad)), y0=cy-(int)((R-len)*cosf(rad));
-      int x1=cx+(int)(R*sinf(rad)),       y1=cy-(int)(R*cosf(rad));
-      canvas.drawLine(x0,y0,x1,y1,0x6B4D);
-    }
-    float rr=shown; if(rr>90)rr=90; if(rr<-90)rr=-90;
-    float rad=rr*0.017453f;
-    int ex=cx+(int)(R*sinf(rad)), ey=cy-(int)(R*cosf(rad));
-    uint16_t nc = angTared?TFT_ORANGE:TFT_GREEN;
-    canvas.drawLine(cx,cy,ex,ey,nc); canvas.drawLine(cx-1,cy,ex,ey,nc);
-    canvas.fillCircle(cx,cy,4,TFT_WHITE);
-    canvas.setTextColor(TFT_CYAN,COL_BG);
-    canvas.drawString(angTared?"tocca: annulla zero":"tocca: azzera", W/2, H-12);
+  char t[32]; snprintf(t, sizeof(t), "%s  %d/4", LVL_VIEW[levelMode], levelMode + 1);
+  canvas.setTextColor(COL_ACCENT, COL_BG); canvas.drawString(t, W/2, BAR_H + 8);
+  int y0 = BAR_H + 18;
+  switch (levelMode){
+    case LVL_BUBBLE: renderLvlBubble(y0, ax, ay, az); break;
+    case LVL_TUBE:   renderLvlTube(y0, ax, ay, az);   break;
+    case LVL_INCL:   renderLvlIncl(y0, ax, ay, az);   break;
+    default:         renderLvlVib(y0);                break;
   }
   canvas.setTextDatum(top_left);
-  canvas.pushSprite(0,0);
+  canvas.pushSprite(0, 0);
+}
+
+void levelKey2(){ levelMode = (levelMode + 1) % 4; lvlArmAt = 0; lvlWasLevel = false; }
+void levelTap(int x, int y){
+  if (levelMode == LVL_BUBBLE){
+    if (!levelDouble()) return;
+    if (lvlCal){ lvlCal = false; lvlCalX = lvlCalY = 0; }
+    else { lvlCal = true; lvlCalX = sAx; lvlCalY = sAy; M5.Speaker.tone(2200, 80); }
+    levelSaveCal();
+  } else if (levelMode == LVL_TUBE){
+    if (!levelDouble()) return;
+    tubeZero = tubeZero != 0 ? 0 : atan2f(sAx, sqrtf(sAy * sAy + sAz * sAz)) * 57.2958f;
+  } else if (levelMode == LVL_INCL){
+    if (hit(lbZero, x, y)){ if (!angTared){ angOffset = lastAng; angTared = true; } else { angTared = false; angOffset = 0; } inclMax = 0; }
+    else if (hit(lbHold, x, y)){ inclHold = !inclHold; if (inclHold){ inclHeld = lastAng - (angTared ? angOffset : 0.0f); M5.Speaker.tone(2200, 50); } }
+  } else { vibPeak = 0; }
 }
 // ================= PAGINA WIFI: LISTA / CANALI / MISURA / RETE =================
 // KEY2 cambia vista. Le scansioni sono asincrone (WiFi.scanNetworks(true)) e le
@@ -3228,7 +3422,7 @@ void renderGpsStat(int y0){
   canvas.setTextFont(&fonts::Font0);
   char b[24]; int y = y0+56;
   satPrune();
-  snprintf(b, sizeof(b), "%d / %d", satUsedCount(), gSatN);               gpsRow(y, "Sat usati/visti", b); y += 15;
+  snprintf(b, sizeof(b), "%d/%d/%d", satUsedCount(), satHeardCount(), gSatN); gpsRow(y, "Usati/ricev./tot", b); y += 15;
   snprintf(b, sizeof(b), "%s", gps.hdop.isValid()?String(gps.hdop.hdop(),1).c_str():"---");
   float hd = gps.hdop.isValid() ? gps.hdop.hdop() : 99;
   gpsRow(y, "HDOP", b, hd < 2 ? TFT_GREEN : hd < 5 ? TFT_YELLOW : TFT_ORANGE); y += 15;
@@ -3260,9 +3454,10 @@ void renderGpsSky(int y0){
     float r = R * (90 - constrain((int)s.el, 0, 90)) / 90.0f, a = s.az * DEG_TO_RAD;
     int x = cx + r * sinf(a), y = cy - r * cosf(a);
     uint16_t c = snrColor(s.snr);
-    if (satUsed(s.prn)) canvas.fillCircle(x, y, 4, c); else canvas.drawCircle(x, y, 4, c);
+    if (s.snr <= 0) canvas.fillCircle(x, y, 1, COL_MUTED);                  // solo previsto (almanacco): nessun segnale
+    else if (satUsed(s.sys, s.prn)) canvas.fillCircle(x, y, 4, c); else canvas.drawCircle(x, y, 4, c);
   }
-  char b[28]; snprintf(b, sizeof(b), "in uso %d  -  visti %d", satUsedCount(), gSatN);
+  char b[28]; snprintf(b, sizeof(b), "usati %d  ricevuti %d/%d", satUsedCount(), satHeardCount(), gSatN);
   canvas.setTextColor(TFT_WHITE, COL_BG); canvas.drawString(b, W/2, cy+R+10);
   // barre del segnale, dal piu' forte
   int idx[MAX_SATS]; for (int i = 0; i < gSatN; i++) idx[i] = i;
@@ -3270,9 +3465,10 @@ void renderGpsSky(int y0){
   const int NB = 12, bw = (W - 8) / NB, by = H - 34, bh = by - (cy + R + 20);
   for (int k = 0; k < NB && k < gSatN; k++){
     GSat& s = gSats[idx[k]];
+    if (s.snr <= 0) break;   // ordinati per segnale: da qui in poi solo previsti
     int h = s.snr > 0 ? constrain(s.snr, 0, 50) * bh / 50 : 2;
     int x = 4 + k * bw;
-    if (satUsed(s.prn)) canvas.fillRect(x, by - h, bw - 2, h, snrColor(s.snr));
+    if (satUsed(s.sys, s.prn)) canvas.fillRect(x, by - h, bw - 2, h, snrColor(s.snr));
     else canvas.drawRect(x, by - h, bw - 2, h, snrColor(s.snr));
   }
   canvas.drawFastHLine(4, by, W - 8, COL_LINE);
@@ -3370,6 +3566,272 @@ void renderGpsHome(int y0){
   canvas.drawString(moving ? "rispetto a dove vai" : "fermo: N verso nord", W/2, cy + R + 50);
 }
 
+// ---- vista COMUNE: in che comune sono ----
+// Il nome arriva dal telefono (app collegata: geocoder di Android, niente WiFi)
+// oppure, senza app, dal WiFi del Nesso con Nominatim (OpenStreetMap, zoom 10 =
+// confine comunale). Si aggiorna quando ti sposti di 400 m, al massimo 1 volta al minuto.
+String   plName = "", plProv = "", plReg = "", plSrc = "", plState = "", plPrev = "";
+double   plLat = 0, plLon = 0;
+uint32_t plAt = 0, plTriedAt = 0, plAskAt = 0, plNewAt = 0;
+bool     plBusy = false, plForce = false;
+
+// i font interni non hanno le lettere accentate: "Forlì" -> "Forli'", "Cantù" -> "Cantu'"
+String asciiIt(const String& s){
+  static const char* base = "AAAAAAACEEEEIIIIDNOOOOOxOUUUUYTsaaaaaaaceeeeiiiidnooooo/ouuuuyty";
+  String o; o.reserve(s.length());
+  for (size_t i = 0; i < s.length(); i++){
+    uint8_t c = s[i];
+    if (c < 0x80){ o += (char)c; continue; }
+    if (c == 0xC3 && i + 1 < s.length()){
+      uint8_t d = (uint8_t)s[++i];
+      if (d >= 0x80 && d <= 0xBF){
+        o += base[d - 0x80];
+        uint8_t l = d >= 0xA0 ? d - 0x20 : d;   // grave/acuto -> apostrofo, all'italiana
+        if (l == 0x80 || l == 0x81 || l == 0x88 || l == 0x89 || l == 0x8C || l == 0x8D || l == 0x92 || l == 0x93 || l == 0x99 || l == 0x9A) o += '\'';
+      }
+      continue;
+    }
+    if (c == 0xE2 && i + 2 < s.length() && (uint8_t)s[i+1] == 0x80 && (uint8_t)s[i+2] == 0x99){ o += '\''; i += 2; continue; }   // apostrofo tipografico
+    while (i + 1 < s.length() && ((uint8_t)s[i+1] & 0xC0) == 0x80) i++;   // altri caratteri: salto
+  }
+  return o;
+}
+void placeSet(const String& name, const String& prov, const String& reg, double la, double lo, const char* src){
+  String n = asciiIt(name);
+  if (plName.length() && n != plName){ plPrev = plName; plNewAt = millis(); M5.Speaker.tone(2200, 70); }   // cambio comune
+  plName = n; plProv = asciiIt(prov); plReg = asciiIt(reg);
+  plLat = la; plLon = lo; plAt = millis(); plSrc = src; plState = ""; plAskAt = 0;
+}
+bool appListening();   // l'app ascolta gli eventi? (definita dopo il servizio BLE)
+
+bool placeFetchWifi(double la, double lo){
+  if (gWifiSsid.length() == 0){ plState = "senza app serve il WiFi"; return false; }
+  plBusy = true; plState = "connessione WiFi..."; render();
+  wifiScanWait();
+  WiFi.persistent(false);
+  WiFi.mode(WIFI_OFF); delay(150);
+  WiFi.mode(WIFI_STA); delay(150);
+  WiFi.begin(gWifiSsid.c_str(), gWifiPass.c_str());
+  uint32_t t0 = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 12000){ delay(200); handleGpsRx(); }
+  bool ok = false;
+  if (WiFi.status() != WL_CONNECTED) plState = "WiFi non collegato";
+  else {
+    plState = "cerco il comune..."; render();
+    WiFiClientSecure client; client.setInsecure();
+    HTTPClient http;
+    char url[200];
+    snprintf(url, sizeof(url), "https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=10&addressdetails=1&accept-language=it&lat=%.5f&lon=%.5f", la, lo);
+    if (http.begin(client, url)){
+      http.setUserAgent(String("NessoN1/") + FW_VERSION);
+      http.setTimeout(10000);
+      int code = http.GET();
+      if (code == 200){
+        JsonDocument doc;
+        if (!deserializeJson(doc, http.getString())){
+          JsonObject a = doc["address"];
+          String name = doc["name"] | "";
+          if (!name.length()) name = String(a["city"] | "");
+          if (!name.length()) name = String(a["town"] | "");
+          if (!name.length()) name = String(a["village"] | "");
+          if (!name.length()) name = String(a["municipality"] | "");
+          String iso = a["ISO3166-2-lvl6"] | "";       // "IT-TV" -> TV
+          String prov = iso.startsWith("IT-") ? iso.substring(3) : String(a["county"] | "");
+          if (name.length()){ placeSet(name, prov, String(a["state"] | ""), la, lo, "WiFi"); ok = true; }
+          else plState = "qui non c'e' un comune";
+        } else plState = "risposta non valida";
+      } else plState = "errore Nominatim " + String(code);
+      http.end();
+    }
+  }
+  WiFi.disconnect(true); WiFi.mode(WIFI_OFF);
+  plBusy = false;
+  return ok;
+}
+
+// chiamata dal loop: aggiorna solo con la vista COMUNE aperta e lo schermo acceso
+// ---- comuni senza internet: confini ISTAT nella partizione dati "ffat" ----
+// tools/make_comuni.py crea comuni.bin (7.900 comuni, ~1.2 MB), scritto a 0x610000.
+// La partizione e' mappata in memoria: niente file system, si legge come un array.
+const uint8_t* cmnData = nullptr;
+uint32_t cmnN = 0, cmnIdx = 0;
+double   cmnSx = 0, cmnSy = 0, cmnTx = 0, cmnTy = 0;
+bool     cmnTried = false;
+float    plNearM = 0;          // 0 = dentro il comune; >0 = fuori, a questa distanza dal confine
+esp_partition_mmap_handle_t cmnHandle;
+
+static inline uint32_t cmnU32(uint32_t o){ uint32_t v; memcpy(&v, cmnData + o, 4); return v; }
+static inline int32_t  cmnI32(uint32_t o){ int32_t v;  memcpy(&v, cmnData + o, 4); return v; }
+static inline int16_t  cmnI16(uint32_t o){ int16_t v;  memcpy(&v, cmnData + o, 2); return v; }
+static inline uint16_t cmnU16(uint32_t o){ uint16_t v; memcpy(&v, cmnData + o, 2); return v; }
+
+bool comuniOpen(){
+  if (cmnTried) return cmnData != nullptr;
+  cmnTried = true;
+  const esp_partition_t* p = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "ffat");
+  if (!p) return false;
+  uint8_t h[64];
+  if (esp_partition_read(p, 0, h, sizeof(h)) != ESP_OK || memcmp(h, "CMN1", 4) != 0) return false;
+  uint32_t total; memcpy(&total, h + 20, 4);
+  if (total < 64 || total > p->size) return false;
+  const void* ptr = nullptr;
+  if (esp_partition_mmap(p, 0, total, ESP_PARTITION_MMAP_DATA, &ptr, &cmnHandle) != ESP_OK) return false;
+  cmnData = (const uint8_t*)ptr;
+  memcpy(&cmnN, h + 8, 4); memcpy(&cmnIdx, h + 12, 4);
+  memcpy(&cmnSx, h + 24, 8); memcpy(&cmnSy, h + 32, 8); memcpy(&cmnTx, h + 40, 8); memcpy(&cmnTy, h + 48, 8);
+  return true;
+}
+
+// pari/dispari su tutti gli anelli (buchi e isole compresi); se dist != null calcola anche
+// la distanza minima dai lati, in metri (mx/my = metri per unita' quantizzata)
+bool cmnInside(uint32_t go, double px, double py, double mx, double my, float* dist){
+  bool in = false; double best = 1e18;
+  uint16_t nr = cmnU16(go); uint32_t o = go + 2;
+  for (uint16_t r = 0; r < nr; r++){
+    uint16_t np = cmnU16(o);
+    int32_t x = cmnI32(o + 2), y = cmnI32(o + 6);
+    int32_t x0 = x, y0 = y;
+    o += 10;
+    for (uint16_t k = 0; k < np; k++){
+      int32_t nx, ny;
+      if (k + 1 < np){ nx = x + cmnI16(o); ny = y + cmnI16(o + 2); o += 4; }
+      else { nx = x0; ny = y0; }                 // lato di chiusura
+      if ((y > py) != (ny > py) && px < (double)(nx - x) * (py - y) / (double)(ny - y) + x) in = !in;
+      if (dist){
+        double ax = (x - px) * mx, ay = (y - py) * my, bx = (nx - px) * mx, by = (ny - py) * my;
+        double dx = bx - ax, dy = by - ay, l2 = dx * dx + dy * dy;
+        double t = l2 > 0 ? -(ax * dx + ay * dy) / l2 : 0; t = t < 0 ? 0 : t > 1 ? 1 : t;
+        double ex = ax + t * dx, ey = ay + t * dy, d2 = ex * ex + ey * ey;
+        if (d2 < best) best = d2;
+      }
+      x = nx; y = ny;
+    }
+  }
+  if (dist) *dist = sqrt(best);
+  return in;
+}
+
+// trova il comune; se sei appena fuori da tutti (mare, lago, confine di stato) prende il
+// piu' vicino entro 3 km. Ritorna false se non c'e' niente (estero o dati assenti).
+bool comuniLookup(double la, double lo){
+  if (!comuniOpen()) return false;
+  double px = (lo - cmnTx) / cmnSx, py = (la - cmnTy) / cmnSy;
+  double mx = cmnSx * 111320.0 * cos(la * DEG_TO_RAD), my = cmnSy * 110574.0;
+  double mgx = 3000.0 / mx, mgy = 3000.0 / my;     // margine di 3 km per il "vicino a"
+  int32_t bestI = -1; float bestD = 1e9;
+  for (uint32_t i = 0; i < cmnN; i++){
+    uint32_t e = cmnIdx + i * 24;
+    double x0 = cmnI32(e), y0 = cmnI32(e + 4), x1 = cmnI32(e + 8), y1 = cmnI32(e + 12);
+    if (px < x0 - mgx || px > x1 + mgx || py < y0 - mgy || py > y1 + mgy) continue;
+    bool inBox = px >= x0 && px <= x1 && py >= y0 && py <= y1;
+    float d = 1e9;
+    if (inBox && cmnInside(cmnU32(e + 16), px, py, mx, my, nullptr)){ bestI = i; bestD = 0; break; }
+    cmnInside(cmnU32(e + 16), px, py, mx, my, &d);
+    if (d < bestD){ bestD = d; bestI = i; }
+    if ((i & 255) == 0) yield();
+  }
+  if (bestI < 0 || bestD > 3000) return false;
+  const char* nm = (const char*)cmnData + cmnU32(cmnIdx + bestI * 24 + 20);
+  const char* pv = nm + strlen(nm) + 1;
+  const char* rg = pv + strlen(pv) + 1;
+  plNearM = bestD;
+  placeSet(String(nm), String(pv), String(rg), la, lo, "mappa");
+  return true;
+}
+
+void placePoll(){
+  if (page != PG_GPS || gpsView != GV_PLACE || !screenOn || plBusy || !gps.location.isValid()) return;
+  double la = gps.location.lat(), lo = gps.location.lng();
+  if (comuniOpen() && !plAskAt){                  // prima la mappa nel Nesso: ogni 2 s, senza rete
+    static uint32_t lastMap = 0;
+    if (!plForce && millis() - lastMap < 2000) return;
+    lastMap = millis();
+    if (comuniLookup(la, lo)){ plForce = false; return; }
+    if (plSrc == "mappa"){ plName = ""; plSrc = ""; }   // uscito dall'Italia: chiedo in rete
+  }
+  if (plAskAt){                                   // ho chiesto al telefono: aspetto 6 s
+    if (millis() - plAskAt < 6000) return;
+    plAskAt = 0; placeFetchWifi(la, lo); return;   // nessuna risposta: provo col WiFi
+  }
+  bool moved = !plName.length() || TinyGPSPlus::distanceBetween(la, lo, plLat, plLon) > 400;
+  if (!plForce && (!moved || (plTriedAt && millis() - plTriedAt < 60000))) return;
+  plForce = false; plTriedAt = millis();
+  if (appListening()){
+    plAskAt = millis(); plState = "chiedo al telefono...";
+    appEvt("place?\t" + String(la, 5) + "\t" + String(lo, 5));
+  } else placeFetchWifi(la, lo);
+}
+
+// testo centrato su piu' righe, andando a capo sugli spazi; ritorna la y dopo l'ultima riga
+int drawWrapped(const String& s, int y, int lineH, int maxW){
+  String line = "", word = "";
+  String rest = s + " ";
+  for (size_t i = 0; i < rest.length(); i++){
+    char c = rest[i];
+    if (c != ' '){ word += c; continue; }
+    String test = line.length() ? line + " " + word : word;
+    if (line.length() && canvas.textWidth(test) > maxW){ canvas.drawString(line, W/2, y); y += lineH; line = word; }
+    else line = test;
+    word = "";
+  }
+  if (line.length()){ canvas.drawString(line, W/2, y); y += lineH; }
+  return y;
+}
+
+void renderGpsPlace(int y0){
+  canvas.setTextDatum(middle_center);
+  if (!plName.length()){
+    canvas.setTextFont(&fonts::Font2);
+    canvas.setTextColor(TFT_WHITE, COL_BG);
+    canvas.drawString(gps.location.isValid() ? "Cerco il comune" : "In attesa del fix", W/2, y0 + 40);
+    canvas.setTextFont(&fonts::Font0); canvas.setTextColor(COL_MUTED, COL_BG);
+    if (comuniOpen()){ canvas.drawString("mappa dei comuni", W/2, y0 + 66); canvas.drawString("caricata", W/2, y0 + 78); }
+    else { canvas.drawString("mappa comuni assente:", W/2, y0 + 66); canvas.drawString("uso telefono o WiFi", W/2, y0 + 78); }
+    if (plState.length()){ canvas.setTextColor(plBusy || plAskAt ? TFT_YELLOW : TFT_ORANGE, COL_BG); canvas.drawString(plState, W/2, y0 + 100); }
+    return;
+  }
+  bool fresh = plNewAt && millis() - plNewAt < 15000;
+  canvas.setTextFont(&fonts::Font0);
+  canvas.setTextColor(fresh ? TFT_GREEN : COL_MUTED, COL_BG);
+  canvas.drawString(fresh ? "BENVENUTO A" : (plSrc == "mappa" && plNearM > 0) ? "VICINO A" : "SEI A", W/2, y0 + 10);
+  canvas.setTextFont(&fonts::Font4);
+  if (canvas.textWidth(plName) > (W - 6) * 3) canvas.setTextFont(&fonts::Font2);   // nomi lunghissimi
+  int lh = canvas.fontHeight() + 2;
+  canvas.setTextColor(fresh ? TFT_GREEN : TFT_WHITE, COL_BG);
+  int y = drawWrapped(plName, y0 + 22 + lh / 2, lh, W - 6);
+  canvas.setTextFont(&fonts::Font2); canvas.setTextColor(COL_ACCENT, COL_BG);
+  if (plProv.length()){ String p = plProv.length() <= 2 ? "(" + plProv + ")" : plProv; canvas.drawString(p, W/2, y + 4); y += 18; }
+  canvas.setTextFont(&fonts::Font0); canvas.setTextColor(COL_MUTED, COL_BG);
+  if (plReg.length()){ canvas.drawString(plReg, W/2, y + 4); y += 14; }
+  y = max(y + 10, y0 + 122);
+  uint32_t m = (millis() - plAt) / 60000;
+  String age = m == 0 ? String("adesso") : String(m) + " min fa";
+  if (plSrc == "mappa"){
+    String src = plNearM > 0 ? String("a ") + String((int)plNearM) + " m dal confine" : String("mappa nel Nesso");
+    canvas.drawString(src, W/2, y);
+  } else canvas.drawString("da " + plSrc + ", " + age, W/2, y);
+  y += 12;
+  if (fresh && plPrev.length()){ canvas.drawString("prima: " + plPrev, W/2, y); y += 12; }
+  if (plState.length()){ canvas.setTextColor(plBusy || plAskAt ? TFT_YELLOW : TFT_ORANGE, COL_BG); canvas.drawString(plState, W/2, y); }
+}
+
+// diagnostica via seriale (#gps): stato del GPS, della vista COMUNE e del loop
+uint32_t loopMaxMs = 0, loopMaxAt = 0, loopCount = 0;
+void gpsDiag(){
+  Serial.printf("GPS page=%d view=%d scr=%d ready=%d chars=%lu lastchar=%lums ok=%d fix=%d\n", page, gpsView, screenOn, gpsReady,
+    (unsigned long)gpsCharCount, (unsigned long)(millis() - gpsLastChar), gps.location.isValid(), gpsFixType());
+  Serial.printf("GPS loc age=%lu lat=%.5f lon=%.5f sats=%d kmh=%.1f hdop=%.1f time=%02d:%02d:%02d tage=%lu pass=%lu fail=%lu\n",
+    (unsigned long)gps.location.age(), gps.location.lat(), gps.location.lng(), (int)gps.satellites.value(), gps.speed.kmph(),
+    gps.hdop.hdop(), gps.time.hour(), gps.time.minute(), gps.time.second(), (unsigned long)gps.time.age(),
+    (unsigned long)gps.passedChecksum(), (unsigned long)gps.failedChecksum());
+  Serial.printf("PLACE name=%s src=%s state=%s busy=%d ask=%lu tried=%lus fa app=%d ble=%d usb=%d\n", plName.c_str(), plSrc.c_str(), plState.c_str(),
+    plBusy, (unsigned long)plAskAt, (unsigned long)(plTriedAt ? (millis() - plTriedAt) / 1000 : 0), appListening(), bleConnected, gUsb);
+  Serial.printf("AID %s last=%d %.5f %.5f risposta=%s\n", gpsAidState, lastOk, lastLat, lastLon, casicLast);
+  Serial.printf("LOOP count=%lu max=%lums (%lus fa) heap=%u up=%lus\n", (unsigned long)loopCount, (unsigned long)loopMaxMs,
+    (unsigned long)((millis() - loopMaxAt) / 1000), (unsigned)ESP.getFreeHeap(), (unsigned long)(millis() / 1000));
+  loopMaxMs = 0;
+}
+
 void renderGps(){
   canvas.fillSprite(COL_BG); statusBar();
   canvas.setTextFont(&fonts::Font0); canvas.setTextDatum(middle_center);
@@ -3381,6 +3843,7 @@ void renderGps(){
     case GV_STAT: renderGpsStat(y0); break;
     case GV_SKY:  renderGpsSky(y0);  break;
     case GV_POS:  renderGpsPos(y0);  break;
+    case GV_PLACE: renderGpsPlace(y0); break;
     case GV_TRIP: renderGpsTrip(y0); break;
     case GV_HOME: renderGpsHome(y0); break;
   }
@@ -3392,7 +3855,9 @@ void renderGps(){
   }
   const char* hint = gpsView == GV_TRIP ? "2 tocchi: azzera" :
                      gpsView == GV_HOME ? (wptOk ? "2 tocchi: nuovo punto" : "2 tocchi: salva punto") :
-                     gpsView == GV_SKY  ? "KEY2: vista dopo" : "tocco: ora dal GPS";
+                     gpsView == GV_SKY  ? "KEY2: vista dopo" :
+                     gpsView == GV_PLACE ? "tocco: aggiorna ora" :
+                     gpsView == GV_STAT ? "2 tocchi: riavvia GPS" : "tocco: ora dal GPS";
   canvas.setTextColor(COL_MUTED, COL_BG);
   canvas.drawString(hint, W/2, H-12);
   canvas.setTextDatum(top_left);
@@ -3400,13 +3865,15 @@ void renderGps(){
 }
 
 void gpsTap(){
-  if (gpsView == GV_TRIP || gpsView == GV_HOME){
+  if (gpsView == GV_PLACE){ if (!plBusy && !plAskAt){ plForce = true; plState = gps.location.isValid() ? "aggiorno..." : "serve il fix GPS"; } return; }
+  if (gpsView == GV_TRIP || gpsView == GV_HOME || gpsView == GV_STAT){
     if (gpsArmAt && millis() - gpsArmAt < 2000){
       gpsArmAt = 0;
-      if (gpsView == GV_TRIP){ tripReset(); gpsSyncState = "viaggio azzerato"; }
+      if (gpsView == GV_STAT){ gpsReset(2); gpsSyncState = "GPS riavviato"; M5.Speaker.tone(1800, 80); }
+      else if (gpsView == GV_TRIP){ tripReset(); gpsSyncState = "viaggio azzerato"; }
       else if (!gps.location.isValid()) gpsSyncState = "serve il fix GPS";
       else { wptSet(true, gps.location.lat(), gps.location.lng()); gpsSyncState = "punto salvato!"; M5.Speaker.tone(2600, 60); }
-    } else { gpsArmAt = millis(); gpsSyncState = "tocca ancora: conferma"; }
+    } else { gpsArmAt = millis(); gpsSyncState = gpsView == GV_STAT ? "tocca ancora: riavvia" : "tocca ancora: conferma"; }
   } else if (gpsView != GV_SKY) gpsTimeSync();
 }
 // ================= PAGINA METEO: ORA / PROSSIME ORE / PROSSIMI GIORNI =================
@@ -3601,7 +4068,7 @@ void onEnter(){
 void key2Action(){
   switch(page){
     case PG_DRAW:  canvas.fillRect(0,BAR_H,W,H-BAR_H-PAL_H,TFT_BLACK); break;
-    case PG_LEVEL: levelMode ^= 1; break;
+    case PG_LEVEL: levelKey2(); break;
     case PG_WIFI:  wifiKey2(); break;
     case PG_LORA:  loraKey2(); break;
     case PG_IR:    irKey2(); break;
@@ -3626,14 +4093,7 @@ void handleTap(int x,int y){
     return;
   }
   if(page==PG_WIFI){ wifiTap(x,y); render(); return; }
-  if(page==PG_LEVEL){
-    if(levelMode==1){
-      if(!angTared){ angOffset=lastAng; angTared=true; }
-      else { angTared=false; angOffset=0; }
-      render();
-    }
-    return;
-  }
+  if(page==PG_LEVEL){ levelTap(x,y); render(); return; }
   if(page==PG_LORA){ loraTap(x,y); render(); return; }
   if(page==PG_IR){ irTap(x,y); render(); return; }
   if(page==PG_CRONO){ cronoTap(x,y); render(); return; }
@@ -3661,6 +4121,14 @@ void handleTap(int x,int y){
 #define APPCTL_EVT_UUID "6f6a2003-b5a3-4393-a0a9-e50e24dcca9e"
 #define ACTL_LINE 200
 NimBLECharacteristic *actlCmd = nullptr, *actlSta = nullptr, *actlEvt = nullptr;
+uint32_t actlSubs = 0;   // bit per connessione: chi e' iscritto agli EVENTI (cioe' l'app)
+bool appListening(){ return actlSubs != 0 && bleConnected; }   // se sbaglio, dopo 6 s si passa al WiFi
+class AppEvtCB : public NimBLECharacteristicCallbacks {
+  void onSubscribe(NimBLECharacteristic* c, NimBLEConnInfo& info, uint16_t sub) override {
+    uint32_t bit = 1UL << (info.getConnHandle() & 31);
+    if (sub) actlSubs |= bit; else actlSubs &= ~bit;
+  }
+};
 QueueHandle_t actlQ = nullptr;
 
 class AppCtlCB : public NimBLECharacteristicCallbacks {
@@ -3682,6 +4150,7 @@ void appCtlInit(){
   actlEvt = svc->createCharacteristic(APPCTL_EVT_UUID, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
   static AppCtlCB cb;
   actlCmd->setCallbacks(&cb);
+  static AppEvtCB ecb; actlEvt->setCallbacks(&ecb);
   actlSta->setValue(std::string("{}"));
   actlEvt->setValue(std::string(""));
   // timeout schermo scelto dall'app (salvato)
@@ -3868,6 +4337,11 @@ void appCmd(String line){
     if (la >= -90 && la <= 90 && lo >= -180 && lo <= 180 && (la != 0 || lo != 0)){ wptSet(true, la, lo); appEvt("ok\twpt"); }
     else appEvt("err\twpt\tposizione non valida");
   }
+  else if (c == "place"){             // risposta dell'app a "place?": nome, provincia, regione, lat, lon
+    if (n >= 6 && f[1].length()) placeSet(f[1], f[2], f[3], f[4].toDouble(), f[5].toDouble(), "telefono");
+    else if (plAskAt){ plAskAt = millis() - 6000; }   // il telefono non lo sa: passo subito al WiFi
+  }
+  else if (c == "gpsrst"){ gpsReset(n >= 2 ? f[1].toInt() : 2); appEvt("ok\tgpsrst"); }
   else if (c == "wpthere"){
     if (gps.location.isValid()){ wptSet(true, gps.location.lat(), gps.location.lng()); appEvt("ok\twpt"); }
     else appEvt("err\twpt\til Nesso non ha il fix GPS");
@@ -4026,6 +4500,8 @@ void setup(){
   gameLoad();                              // record dei giochi
   mouseLoadPrefs();                        // mouse: sensibilita' e vista
   setupLoadPrefs();                        // volume e pagina all'accensione
+  levelLoad();
+  gpsInit();   // GPS acceso da subito: riceve l'aiuto e cerca i satelliti anche fuori dalla pagina GPS
   page = startPage;
   // BLE sempre attivo dal boot (prima partiva solo entrando in MOUSE o in
   // SETUP>WIFI, quindi il dispositivo non appariva finche' non ci navigavi):
@@ -4042,6 +4518,7 @@ void setup(){
 }
 
 void loop(){
+  { static uint32_t prev = 0; uint32_t now = millis(); if (prev && now - prev > loopMaxMs){ loopMaxMs = now - prev; loopMaxAt = now; } prev = now; loopCount++; }
   M5.update();
   companionPollSerial();   // dati dal PC (Desktop Companion): letti sempre, su qualsiasi pagina
   appCtlPoll();            // comandi dall'app Android via BLE (anche a schermo spento)
@@ -4051,6 +4528,7 @@ void loop(){
   static uint32_t lastBatt=0;
   if(gLevel<0 || millis()-lastBatt>2000){
     lastBatt=millis(); gLevel=M5.Power.getBatteryLevel(); gChg=((int)M5.Power.isCharging())>0;
+    { auto cs=M5.Power.getChargeState(); gUsb = cs==m5::charge_state_t::charging || cs==m5::charge_state_t::full; }
     batteryLog();                         // storico per il grafico della pagina SETUP
   }
 
@@ -4066,7 +4544,7 @@ void loop(){
   if(alarmOn && (btnA || btnB || (down && !touchPrev))){ alarmStop(); touchPrev = down; render(); return; }
 
   if(!screenOn){                          // schermo spento: il primo input riaccende e basta
-    if(btnA || btnB || down) wakeScreen();
+    if(btnA || btnB || down || (page==PG_GPS && gUsb)) wakeScreen();   // GPS: attacco l'USB -> si riaccende da solo
     if(page==PG_LORA || loraBg()) handleLoraRx();   // pagina LoRa, app che guarda o ricerca preset
     loraScanPoll();
     handleGpsRx();                        // GPS: una volta acceso, legge sempre (il viaggio continua a contare)
@@ -4074,7 +4552,8 @@ void loop(){
   }
   uint32_t scrTo = SCR_TIMEOUTS[scrIdx];
   bool compLive = page==PG_COMP && (companionPcConnected() || companionPhoneLive());   // il companion resta acceso col PC collegato
-  if(scrTo>0 && page!=PG_TORCH && page!=PG_GAME && !compLive && !alarmOn && millis()-lastActivity>scrTo){ sleepScreen(); return; }
+  bool gpsUsb = page==PG_GPS && gUsb;   // GPS sotto USB (es. in auto): schermo sempre acceso
+  if(scrTo>0 && page!=PG_TORCH && page!=PG_GAME && !compLive && !gpsUsb && !alarmOn && millis()-lastActivity>scrTo){ sleepScreen(); return; }
 
   if(millis()-lastBlink>800){ lastBlink=millis(); ledOn=!ledOn; setLed(ledOn); }
 
@@ -4102,10 +4581,13 @@ void loop(){
   { static bool bgWas = false; bool bg = loraBg();   // l'app ha smesso di guardare: radio in standby
     if (bgWas && !bg && page != PG_LORA && loraReady && loraOk) radio.standby();
     bgWas = bg; }
+  gpsAidRetry();
+  gpsLastSave();   // ultima posizione buona in flash, per l'avvio rapido
   handleGpsRx();   // NMEA: una volta acceso il GPS (pagina GPS o METEO) lo leggo sempre, cosi' il viaggio continua a contare
 
   wifiPoll();                               // scansioni WiFi asincrone (lista e misura)
-  weatherAutoPoll();                        // METEO: dati vecchi -> aggiorno da solo via WiFi
+  weatherAutoPoll();
+  placePoll();                              // GPS > COMUNE: chiede il nome al telefono o via WiFi                        // METEO: dati vecchi -> aggiorno da solo via WiFi
 
   if(page==PG_IR && irMsg && millis()-irMsg>1500){ irMsg=0; irState="pronto"; }
 
@@ -4116,6 +4598,6 @@ void loop(){
   // refresh: il gioco e il mouse girano piu' veloci (~25 fps), le altre pagine ogni 120 ms
   autoRotate(false);   // se il Nesso viene capovolto, gira lo schermo
   static uint32_t lr=0, lg=0;
-  if(page==PG_COMP || page==PG_GAME || page==PG_MOUSE || page==PG_TORCH || (page==PG_CRONO && (alarmOn || (cronoRun && cronoView==CV_SW))) || (page==PG_WEATHER && wxHaveData && wxView==0)){ if(millis()-lg>40){ lg=millis(); render(); } }
+  if(page==PG_COMP || page==PG_GAME || page==PG_MOUSE || page==PG_TORCH || page==PG_LEVEL || (page==PG_CRONO && (alarmOn || (cronoRun && cronoView==CV_SW))) || (page==PG_WEATHER && wxHaveData && wxView==0)){ if(millis()-lg>40){ lg=millis(); render(); } }
   else if(millis()-lr>120){ lr=millis(); render(); }
 }

@@ -269,6 +269,17 @@ void companionPollSerial(){
     if(c == '\n'){
       compLine.trim();
       if(compLine == "#shot") compScreenshot();
+      else if(compLine == "#gps") gpsDiag();
+      else if(compLine == "#nmea") nmeaEchoUntil = millis() + 4000;
+      else if(compLine.startsWith("#gpsrst")){ int m = compLine.length() > 8 ? compLine.substring(8).toInt() : 0; gpsReset(m); Serial.printf("GPSRST %d\n", m); nmeaEchoUntil = millis() + 4000; }
+      else if(compLine == "#gpspwr"){ Serial.printf("EXT prima=%d\n", (int)M5.Power.getExtOutput()); M5.Power.setExtOutput(false); delay(1500); M5.Power.setExtOutput(true); Serial.printf("EXT dopo=%d\n", (int)M5.Power.getExtOutput()); gpsAidAt = millis() + 2000; }
+      else if(compLine.startsWith("#comune ")){   // "#comune 45.43 12.33": prova la mappa dei comuni
+        int sp = compLine.indexOf(' ', 8); double la = compLine.substring(8, sp).toDouble(), lo = compLine.substring(sp + 1).toDouble();
+        uint32_t t0 = micros(); bool ok = comuniLookup(la, lo); uint32_t us = micros() - t0;
+        Serial.printf("COMUNE ok=%d %s (%s) %s vicino=%.0fm in %lu us, mappa=%d n=%lu\n", ok, plName.c_str(), plProv.c_str(), plReg.c_str(), plNearM, (unsigned long)us, comuniOpen(), (unsigned long)cmnN);
+      }
+      else if(compLine == "#gpsaid"){ gpsAid(); Serial.printf("AID %s\n", gpsAidState); }
+      else if(compLine == "#scr"){ Serial.printf("SCR %d %d\n", W, H); Serial.write((const uint8_t*)canvas.getBuffer(), W * H * 2); Serial.flush(); }
       else if(compLine == "#imu"){   // per tarare la rotazione: accelerazione e rotazione attuali
         float ax = 0, ay = 0, az = 0; M5.Imu.update(); M5.Imu.getAccelData(&ax, &ay, &az);
         Serial.printf("IMU ax=%.2f ay=%.2f az=%.2f rot=%d segni l=%d p=%d\n", ax, ay, az, curRot, rotSignL, rotSignP);

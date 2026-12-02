@@ -64,6 +64,24 @@ Su queste pagine KEY2 cambia vista e il tocco fa l'azione della vista.
 
 Il tocco sui pulsanti vale anche qualche pixel fuori dal bordo; su CRONO tutta la striscia in basso è cliccabile.
 
+### Nesso N1: BOLLA, comuni e GPS (1.8.0)
+
+- **BOLLA**: BOLLA (livella tonda; 2 tocchi = taratura salvata, bip quando è in bolla), LIVELLA A TUBO (gradi, pendenza %, mm/m; 2 tocchi = zero), INCLINOMETRO (ZERO, BLOCCA, massimo), VIBRAZIONI (milli-g con grafico e picco; tocco = azzera il picco).
+- **GPS > COMUNE**: in che comune sei, con provincia e regione, **senza internet**. I confini dei 7.895 comuni (ISTAT via [openpolis/geojson-italy](https://github.com/openpolis/geojson-italy), CC-BY 4.0) stanno nella partizione dati del Nesso: bip e "BENVENUTO A" quando passi il confine, "VICINO A" su laghi, mare e confini di stato. All'estero lo chiede al telefono (app collegata) o via WiFi (Nominatim).
+- **GPS**: alimentato da USB lo schermo resta acceso sulla pagina GPS (e si riaccende quando colleghi il cavo). Il GPS si accende all'avvio, salva l'ultima posizione buona e la manda al modulo (AT6558, messaggio CASIC AID-INI) insieme all'ora: il fix arriva prima. STATO: 2 tocchi = riavvia il modulo. CIELO distingue i satelliti usati, ricevuti e solo previsti.
+
+La mappa dei comuni va scritta una volta sola (gli aggiornamenti dal Desktop Companion toccano solo l'app e non la cancellano):
+
+```
+esptool --chip esp32c6 --port COMx write-flash 0x610000 firmware/nesso_n1/build/comuni.bin
+```
+
+Per rigenerarla: `python firmware/nesso_n1/tools/make_comuni.py limits_IT_municipalities.topo.json comuni.bin`.
+
+Dalla seriale USB (115200) il Nesso risponde a `#gps` (stato del GPS e del loop), `#nmea` (frasi grezze per 4 s), `#gpsrst 0-3` (riavvio caldo/tiepido/freddo/di fabbrica), `#comune lat lon` (prova la mappa).
+
+L'app Android 1.3.0 risponde al Nesso quando chiede il comune fuori dall'Italia (geocoder del telefono) e conosce il comando `gpsrst`.
+
 Il sorgente dell'app è nella cartella [`android/`](android/) (Kotlin + Compose): `cd android` e `gradlew assembleDebug`, l'APK esce in `android/app/build/outputs/apk/debug/`.
 
 ## Uso

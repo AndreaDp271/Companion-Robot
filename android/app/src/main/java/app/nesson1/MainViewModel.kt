@@ -13,6 +13,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.Locale
+import android.location.Geocoder
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
     val ble = NessoBle(app)
@@ -103,6 +106,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 else "Non si connette: ${f.getOrNull(2) ?: "errore"}"
             }
             "gps" -> GpsInfo.parse(f)?.let { _gps.value = it }
+            "place?" -> {   // il Nesso (GPS > COMUNE) chiede in che comune si trova
+                val la = f.getOrNull(1)?.toDoubleOrNull(); val lo = f.getOrNull(2)?.toDoubleOrNull()
+                if (la != null && lo != null) answerPlace(la, lo)
+            }
             "lstat" -> LoraStat.parse(f)?.let { _loraStat.value = it; _loraChans.value = emptyList() }   // seguono le righe lch
             "lch" -> if (f.size >= 4) {
                 val c = LoraChan(f[1].toIntOrNull() ?: 0, f[2], f[3])
@@ -216,6 +223,25 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
     fun gpsRefresh() = ble.send("gps")
+
+    /** Geocoder di Android (usa la rete del telefono): comune, sigla/nome provincia, regione. */
+    private fun answerPlace(lat: Double, lon: Double) {
+        viewModelScope.launch {
+            val a = withContext(Dispatchers.IO) {
+                runCatching {
+                    if (!Geocoder.isPresent()) null
+                    else @Suppress("DEPRECATION") Geocoder(getApplication(), Locale.ITALY).getFromLocation(lat, lon, 1)?.firstOrNull()
+                }.getOrNull()
+            }
+            val name = a?.locality ?: ""
+            val prov = (a?.subAdminArea ?: "")
+                .removePrefix("Provincia di ").removePrefix("Provincia del ").removePrefix("Provincia dell'")
+                .removePrefix("Città Metropolitana di ").removePrefix("Città metropolitana di ")
+            val reg = a?.adminArea ?: ""
+            if (name.isEmpty()) ble.send("place")   // non lo so: il Nesso prova col suo WiFi
+            else ble.send("place", name, prov, reg, "%.5f".format(Locale.US, lat), "%.5f".format(Locale.US, lon))
+        }
+    }
     fun waypointHere() = ble.send("wpthere")
     fun waypointClear() = ble.send("wptclear")
     fun tripReset() = ble.send("trip0")
