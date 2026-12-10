@@ -95,6 +95,7 @@
 #include <NimBLEServer.h>
 #include <NimBLEHIDDevice.h>
 #include <NimBLECharacteristic.h>
+#include <algorithm>
 #include <TinyGPSPlus.h>   // parsing NMEA per la pagina GPS (Quectel L80-M39)
 
 // ---- dimensioni schermo (verticale) ----
@@ -671,6 +672,8 @@ void gsvSat(int sys, int prn, const char* el, const char* az, const char* snr){
   gSats[i].snr = *snr ? atoi(snr) : -1;
   gSats[i].seen = millis();
 }
+char     gpsAnt[12] = "?";           // da "$GPTXT,...,ANTENNA OK|OPEN|SHORT" (ATGM336H)
+uint32_t gpsT0 = 0, gpsTtff = 0;    // avvio/riavvio del modulo e tempo al primo fix (ms, 0 = non ancora)
 void nmeaLine(char* line){   // line = "GPGSV,3,1,11,..." (checksum gia' verificato e tolto)
   if (strlen(line) < 6) return;
   const char* type = line + 2;
@@ -689,6 +692,8 @@ void nmeaLine(char* line){   // line = "GPGSV,3,1,11,..." (checksum gia' verific
       int prn = atoi(f[k]);
       if (prn > 0 && gUsedN < 24) gUsed[gUsedN++] = (uint16_t)(sys << 8 | prn);
     }
+  } else if (!strncmp(type, "TXT", 3) && n > 4 && !strncmp(f[4], "ANTENNA ", 8)){
+    strlcpy(gpsAnt, f[4] + 8, sizeof(gpsAnt));
   }
 }
 uint32_t nmeaEchoUntil = 0;   // #nmea: copia le frasi grezze sulla seriale per qualche secondo
@@ -719,6 +724,11 @@ void satPrune(){   // via i satelliti non piu' annunciati da 8 s
 }
 int satHeardCount(){ int c = 0; for (int i = 0; i < gSatN; i++) if (gSats[i].snr > 0) c++; return c; }   // con segnale
 int satUsedCount(){ int c = 0; for (int i = 0; i < gSatN; i++) if (satUsed(gSats[i].sys, gSats[i].prn)) c++; return c; }
+// SNR tutti < 25-30 dB all'aperto = problema RF (antenna/cavo/IPEX)
+void satSnrStats(int& snrMax, int& n30, int& nSig){
+  snrMax = 0; n30 = 0; nSig = 0;
+  for (int i = 0; i < gSatN; i++) if (gSats[i].snr > 0){ nSig++; snrMax = max(snrMax, (int)gSats[i].snr); if (gSats[i].snr >= 30) n30++; }
+}
 
 // ---- viaggio (contachilometri) ----
 // Sommo la distanza tra un fix e il successivo solo se il fix e' buono (HDOP < 5)
@@ -826,13 +836,14 @@ void gpsReset(int mode){
   char out[24]; snprintf(out, sizeof(out), "$%s*%02X\r\n", b, cs);
   gpsSerial.print(out);
   satPrune(); gSatN = 0; gUsedN = 0;
+  gpsT0 = millis(); gpsTtff = 0;
   gpsAidAt = millis() + 1500;
 }
 void gpsInit(){
   if (gpsReady) return;
   gpsSerial.setRxBufferSize(2048);   // ~2 s di NMEA: se il loop si ferma un attimo non perdo le frasi del fix
   gpsSerial.begin(GPS_BAUD, SERIAL_8N1, GPS_RX_PIN, GPS_TX_PIN);
-  gpsReady = true;
+  gpsReady = true; gpsT0 = millis();
   gpsLastLoad(); delay(50); gpsAid();   // aiuto al modulo per il primo fix
 }
 // risposte binarie CASIC: ACK-ACK (05 01) / ACK-NAK (05 00) con classe e id del messaggio confermato
@@ -849,7 +860,7 @@ void handleGpsRx(){
     char c = gpsSerial.read();
     casicSniff((uint8_t)c);
     nmeaFeed(c);
-    if (gps.encode(c) && gps.location.isUpdated()) tripUpdate();
+    if (gps.encode(c) && gps.location.isUpdated()){ if (!gpsTtff) gpsTtff = max(1UL, millis() - gpsT0); tripUpdate(); }
     gpsLastChar = millis(); gpsCharCount++;
   }
 }
@@ -3429,6 +3440,9 @@ void renderGpsStat(int y0){
   float pd=gpsPdop(), vd=gpsVdop();
   snprintf(b, sizeof(b), "%s", pd>=0?String(pd,1).c_str():"---");          gpsRow(y, "PDOP", b); y += 15;
   snprintf(b, sizeof(b), "%s", vd>=0?String(vd,1).c_str():"---");          gpsRow(y, "VDOP", b); y += 15;
+  gpsRow(y, "Antenna", gpsAnt, !strcmp(gpsAnt, "OK") ? TFT_GREEN : !strcmp(gpsAnt, "?") ? COL_MUTED : TFT_RED); y += 15;
+  if (gpsTtff) snprintf(b, sizeof(b), "%lus", (unsigned long)(gpsTtff / 1000)); else snprintf(b, sizeof(b), "--- (%lus)", (unsigned long)((millis() - gpsT0) / 1000));
+  gpsRow(y, "1o fix", b); y += 15;
   // quanti satelliti per costellazione
   int cnt[5] = {0,0,0,0,0}; for (int i = 0; i < gSatN; i++) cnt[gSats[i].sys]++;
   for (int s = 0; s < 5; s++) if (cnt[s]){ snprintf(b, sizeof(b), "%d", cnt[s]); gpsRow(y, SYS_NAME[s], b, SYS_COL[s]); y += 15; if (y > H-50) break; }
@@ -3826,6 +3840,9 @@ void gpsDiag(){
     (unsigned long)gps.passedChecksum(), (unsigned long)gps.failedChecksum());
   Serial.printf("PLACE name=%s src=%s state=%s busy=%d ask=%lu tried=%lus fa app=%d ble=%d usb=%d\n", plName.c_str(), plSrc.c_str(), plState.c_str(),
     plBusy, (unsigned long)plAskAt, (unsigned long)(plTriedAt ? (millis() - plTriedAt) / 1000 : 0), appListening(), bleConnected, gUsb);
+  int snrMax, n30, nSig; satSnrStats(snrMax, n30, nSig);
+  Serial.printf("RF ant=%s snrMax=%d sat>=30dB=%d conSegnale=%d ttff=%lus (da %lus)\n", gpsAnt, snrMax, n30, nSig,
+    (unsigned long)(gpsTtff / 1000), (unsigned long)((millis() - gpsT0) / 1000));
   Serial.printf("AID %s last=%d %.5f %.5f risposta=%s\n", gpsAidState, lastOk, lastLat, lastLon, casicLast);
   Serial.printf("LOOP count=%lu max=%lums (%lus fa) heap=%u up=%lus\n", (unsigned long)loopCount, (unsigned long)loopMaxMs,
     (unsigned long)((millis() - loopMaxAt) / 1000), (unsigned)ESP.getFreeHeap(), (unsigned long)(millis() / 1000));
@@ -4362,7 +4379,7 @@ void appCmd(String line){
 void appGpsPush(){
   bool loc = gps.location.isValid();
   satPrune();
-  char b[220];
+  char b[240];
   snprintf(b, sizeof(b), "gps\t%d\t%d\t%.6f\t%.6f\t%.0f\t%.1f\t%.0f\t%d\t%d\t%.1f\t%.3f\t%.0f\t%lu\t%d\t%.6f\t%.6f\t%ld",
     gpsModuleConnected() ? 1 : 0, gpsFixType(),
     loc ? gps.location.lat() : 0.0, loc ? gps.location.lng() : 0.0,
@@ -4372,7 +4389,22 @@ void appGpsPush(){
     satUsedCount(), gSatN, gps.hdop.isValid() ? gps.hdop.hdop() : 99.0,
     tripKm, tripMaxKmh, (unsigned long)(tripMoveMs / 1000),
     wptOk ? 1 : 0, wptLat, wptLon, loc ? (long)(gps.location.age() / 1000) : -1L);
+  // in coda (le app vecchie leggono solo i campi sopra): antenna snrMax sat>=30 conSegnale ttff_s da_s aiuto
+  int snrMax, n30, nSig; satSnrStats(snrMax, n30, nSig);
+  size_t l = strlen(b);
+  snprintf(b + l, sizeof(b) - l, "\t%s\t%d\t%d\t%d\t%lu\t%lu\t%.3s", gpsAnt, snrMax, n30, nSig,
+    (unsigned long)(gpsTtff / 1000), (unsigned long)((millis() - gpsT0) / 1000), strncmp(casicLast, "nessuna", 7) ? casicLast : "-");
   appEvt(String(b));
+  // gsat sys,prn,elev,snr,usato;... ordinati per SNR
+  // shortcut: max 16 satelliti per stare in una notifica BLE (MTU 247), basta per la diagnosi
+  int idx[MAX_SATS]; for (int i = 0; i < gSatN; i++) idx[i] = i;
+  std::sort(idx, idx + gSatN, [](int a, int c){ return gSats[a].snr > gSats[c].snr; });
+  String g = "gsat\t";
+  for (int k = 0; k < gSatN && k < 16; k++){
+    const GSat& t = gSats[idx[k]];
+    g += String(t.sys) + "," + t.prn + "," + t.el + "," + t.snr + "," + (satUsed(t.sys, t.prn) ? 1 : 0) + ";";
+  }
+  appEvt(g);
 }
 
 // ---- LoRa per l'app (scheda LoRa): righe TAB ----
