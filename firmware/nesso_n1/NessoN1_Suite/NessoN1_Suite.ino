@@ -3450,15 +3450,22 @@ void renderGpsStat(int y0){
   float hd = gps.hdop.isValid() ? gps.hdop.hdop() : 99;
   gpsRow(y, "HDOP", b, hd < 2 ? TFT_GREEN : hd < 5 ? TFT_YELLOW : TFT_ORANGE); y += 15;
   float pd=gpsPdop(), vd=gpsVdop();
-  snprintf(b, sizeof(b), "%s", pd>=0?String(pd,1).c_str():"---");          gpsRow(y, "PDOP", b); y += 15;
-  snprintf(b, sizeof(b), "%s", vd>=0?String(vd,1).c_str():"---");          gpsRow(y, "VDOP", b); y += 15;
+  snprintf(b, sizeof(b), "%s/%s", pd>=0?String(pd,1).c_str():"---", vd>=0?String(vd,1).c_str():"---");
+  gpsRow(y, "PDOP/VDOP", b); y += 15;   // una riga sola: sotto devono starci FW modulo e costellazioni
   gpsRow(y, "Antenna", gpsAnt, !strcmp(gpsAnt, "OK") ? TFT_GREEN : !strcmp(gpsAnt, "?") ? COL_MUTED : TFT_RED); y += 15;
   if (gpsTtff) snprintf(b, sizeof(b), "%lus", (unsigned long)(gpsTtff / 1000)); else snprintf(b, sizeof(b), "--- (%lus)", (unsigned long)((millis() - gpsT0) / 1000));
   gpsRow(y, "1o fix", b); y += 15;
   // quanti satelliti per costellazione
+  if (gpsSw[0]){ const char* v = strrchr(gpsSw, ','); gpsRow(y, "FW modulo", v ? v + 1 : gpsSw, COL_MUTED); y += 15; }
+  // satelliti per costellazione in una riga: "GPS/GLO/BDS  11/1/2"
+  static const char* AB[5] = { "GPS", "GLO", "GAL", "BDS", "alt" };
   int cnt[5] = {0,0,0,0,0}; for (int i = 0; i < gSatN; i++) cnt[gSats[i].sys]++;
-  for (int s = 0; s < 5; s++) if (cnt[s]){ snprintf(b, sizeof(b), "%d", cnt[s]); gpsRow(y, SYS_NAME[s], b, SYS_COL[s]); y += 15; if (y > H-50) break; }
-  if (y < H-50 && gpsSw[0]){ const char* v = strrchr(gpsSw, ','); gpsRow(y, "FW modulo", v ? v + 1 : gpsSw, COL_MUTED); y += 15; }
+  char lb[24] = "", vb[24] = "";
+  for (int s = 0; s < 5; s++) if (cnt[s]){
+    if (lb[0]){ strlcat(lb, "/", sizeof(lb)); strlcat(vb, "/", sizeof(vb)); }
+    strlcat(lb, AB[s], sizeof(lb)); snprintf(b, sizeof(b), "%d", cnt[s]); strlcat(vb, b, sizeof(vb));
+  }
+  if (lb[0] && y < H-50){ gpsRow(y, lb, vb); y += 15; }
   if (y < H-50){
     snprintf(b, sizeof(b), "%lu/%lu", (unsigned long)gps.passedChecksum(), (unsigned long)gps.failedChecksum());
     gpsRow(y, "Frasi ok/err", b, COL_MUTED);
