@@ -278,6 +278,9 @@ void companionPollSerial(){
         uint32_t t0 = micros(); bool ok = comuniLookup(la, lo); uint32_t us = micros() - t0;
         Serial.printf("COMUNE ok=%d %s (%s) %s vicino=%.0fm in %lu us, mappa=%d n=%lu\n", ok, plName.c_str(), plProv.c_str(), plReg.c_str(), plNearM, (unsigned long)us, comuniOpen(), (unsigned long)cmnN);
       }
+      else if(compLine.startsWith("#pcas ")){   // "#pcas PCAS11,2": comando CASIC al modulo GPS, poi 3 s di NMEA grezzo
+        gpsPcas(compLine.c_str() + 6); Serial.printf("PCAS %s\n", compLine.c_str() + 6); nmeaEchoUntil = millis() + 3000;
+      }
       else if(compLine == "#gpsaid"){ gpsAid(); Serial.printf("AID %s\n", gpsAidState); }
       else if(compLine == "#scr"){ Serial.printf("SCR %d %d\n", W, H); Serial.write((const uint8_t*)canvas.getBuffer(), W * H * 2); Serial.flush(); }
       else if(compLine == "#imu"){   // per tarare la rotazione: accelerazione e rotazione attuali

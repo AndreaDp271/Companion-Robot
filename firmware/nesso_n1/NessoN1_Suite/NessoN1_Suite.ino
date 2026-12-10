@@ -673,6 +673,7 @@ void gsvSat(int sys, int prn, const char* el, const char* az, const char* snr){
   gSats[i].seen = millis();
 }
 char     gpsAnt[12] = "?";           // da "$GPTXT,...,ANTENNA OK|OPEN|SHORT" (ATGM336H)
+char     gpsSw[40] = "", gpsIc[40] = "";   // risposte a $PCAS06: "SW=..." firmware, "IC=..." chip/modulo
 uint32_t gpsT0 = 0, gpsTtff = 0;    // avvio/riavvio del modulo e tempo al primo fix (ms, 0 = non ancora)
 void nmeaLine(char* line){   // line = "GPGSV,3,1,11,..." (checksum gia' verificato e tolto)
   if (strlen(line) < 6) return;
@@ -692,8 +693,13 @@ void nmeaLine(char* line){   // line = "GPGSV,3,1,11,..." (checksum gia' verific
       int prn = atoi(f[k]);
       if (prn > 0 && gUsedN < 24) gUsed[gUsedN++] = (uint16_t)(sys << 8 | prn);
     }
-  } else if (!strncmp(type, "TXT", 3) && n > 4 && !strncmp(f[4], "ANTENNA ", 8)){
-    strlcpy(gpsAnt, f[4] + 8, sizeof(gpsAnt));
+  } else if (!strncmp(type, "TXT", 3) && n > 4){
+    if (!strncmp(f[4], "ANTENNA ", 8)) strlcpy(gpsAnt, f[4] + 8, sizeof(gpsAnt));
+    else if (!strncmp(f[4], "SW=", 3) || !strncmp(f[4], "IC=", 3)){
+      char* dst = f[4][0] == 'S' ? gpsSw : gpsIc;
+      String t = f[4] + 3; for (int k = 5; k < n; k++){ t += ','; t += f[k]; }   // il testo puo' contenere virgole
+      strlcpy(dst, t.c_str(), 40);
+    }
   }
 }
 uint32_t nmeaEchoUntil = 0;   // #nmea: copia le frasi grezze sulla seriale per qualche secondo
@@ -829,12 +835,16 @@ void gpsAidRetry(){
   if (time(nullptr) > 1700000000 && strstr(gpsAidState, "ora") == nullptr){ gpsAid(); done = true; }
 }
 // riavvio del modulo GPS (comando CASIC $PCAS10): 0 caldo, 1 tiepido, 2 freddo, 3 di fabbrica
+// comando CASIC testuale: body senza '$' e checksum, es. "PCAS06,0"
+void gpsPcas(const char* body){
+  if (!gpsReady) return;
+  uint8_t cs = 0; for (const char* q = body; *q; q++) cs ^= (uint8_t)*q;
+  gpsSerial.printf("$%s*%02X\r\n", body, cs);
+}
 void gpsReset(int mode){
   if (!gpsReady) return;
   char b[16]; snprintf(b, sizeof(b), "PCAS10,%d", constrain(mode, 0, 3));
-  uint8_t cs = 0; for (char* q = b; *q; q++) cs ^= (uint8_t)*q;
-  char out[24]; snprintf(out, sizeof(out), "$%s*%02X\r\n", b, cs);
-  gpsSerial.print(out);
+  gpsPcas(b);
   satPrune(); gSatN = 0; gUsedN = 0;
   gpsT0 = millis(); gpsTtff = 0;
   gpsAidAt = millis() + 1500;
@@ -845,6 +855,8 @@ void gpsInit(){
   gpsSerial.begin(GPS_BAUD, SERIAL_8N1, GPS_RX_PIN, GPS_TX_PIN);
   gpsReady = true; gpsT0 = millis();
   gpsLastLoad(); delay(50); gpsAid();   // aiuto al modulo per il primo fix
+  gpsPcas("PCAS04,7");                  // GPS+BeiDou+GLONASS (non salvato nel modulo: lo rimando a ogni avvio)
+  gpsPcas("PCAS06,0"); gpsPcas("PCAS06,1");   // chiedo versione firmware e modello: rispondono con $GPTXT SW=/IC=
 }
 // risposte binarie CASIC: ACK-ACK (05 01) / ACK-NAK (05 00) con classe e id del messaggio confermato
 uint8_t  csWin[8]; int csN = 0;
@@ -3446,12 +3458,26 @@ void renderGpsStat(int y0){
   // quanti satelliti per costellazione
   int cnt[5] = {0,0,0,0,0}; for (int i = 0; i < gSatN; i++) cnt[gSats[i].sys]++;
   for (int s = 0; s < 5; s++) if (cnt[s]){ snprintf(b, sizeof(b), "%d", cnt[s]); gpsRow(y, SYS_NAME[s], b, SYS_COL[s]); y += 15; if (y > H-50) break; }
+  if (y < H-50 && gpsSw[0]){ const char* v = strrchr(gpsSw, ','); gpsRow(y, "FW modulo", v ? v + 1 : gpsSw, COL_MUTED); y += 15; }
   if (y < H-50){
     snprintf(b, sizeof(b), "%lu/%lu", (unsigned long)gps.passedChecksum(), (unsigned long)gps.failedChecksum());
     gpsRow(y, "Frasi ok/err", b, COL_MUTED);
   }
 }
 
+// simbolo per costellazione: GPS cerchio, GLONASS quadrato, Galileo rombo, BeiDou triangolo, altro croce
+void satMark(int x, int y, int sys, uint16_t c, bool fill){
+  const int r = 4;
+  switch (sys){
+    case 0: if (fill) canvas.fillCircle(x, y, r, c); else canvas.drawCircle(x, y, r, c); break;
+    case 1: if (fill) canvas.fillRect(x-r+1, y-r+1, 2*r-1, 2*r-1, c); else canvas.drawRect(x-r+1, y-r+1, 2*r-1, 2*r-1, c); break;
+    case 2: if (fill){ canvas.fillTriangle(x, y-r-1, x-r-1, y, x+r+1, y, c); canvas.fillTriangle(x, y+r+1, x-r-1, y, x+r+1, y, c); }
+            else { canvas.drawLine(x, y-r-1, x+r+1, y, c); canvas.drawLine(x+r+1, y, x, y+r+1, c); canvas.drawLine(x, y+r+1, x-r-1, y, c); canvas.drawLine(x-r-1, y, x, y-r-1, c); } break;
+    case 3: if (fill) canvas.fillTriangle(x, y-r-1, x-r-1, y+r, x+r+1, y+r, c); else canvas.drawTriangle(x, y-r-1, x-r-1, y+r, x+r+1, y+r, c); break;
+    default: canvas.drawLine(x-r, y-r, x+r, y+r, c); canvas.drawLine(x-r, y+r, x+r, y-r, c); break;
+  }
+}
+bool gpsSkyLegend = false;   // vista CIELO: doppio tocco mostra/nasconde la legenda
 void renderGpsSky(int y0){
   satPrune();
   const int R = 50, cx = W/2, cy = y0 + R + 8;
@@ -3469,7 +3495,7 @@ void renderGpsSky(int y0){
     int x = cx + r * sinf(a), y = cy - r * cosf(a);
     uint16_t c = snrColor(s.snr);
     if (s.snr <= 0) canvas.fillCircle(x, y, 1, COL_MUTED);                  // solo previsto (almanacco): nessun segnale
-    else if (satUsed(s.sys, s.prn)) canvas.fillCircle(x, y, 4, c); else canvas.drawCircle(x, y, 4, c);
+    else satMark(x, y, s.sys, c, satUsed(s.sys, s.prn));
   }
   char b[28]; snprintf(b, sizeof(b), "usati %d  ricevuti %d/%d", satUsedCount(), satHeardCount(), gSatN);
   canvas.setTextColor(TFT_WHITE, COL_BG); canvas.drawString(b, W/2, cy+R+10);
@@ -3486,6 +3512,21 @@ void renderGpsSky(int y0){
     else canvas.drawRect(x, by - h, bw - 2, h, snrColor(s.snr));
   }
   canvas.drawFastHLine(4, by, W - 8, COL_LINE);
+  if (gpsSkyLegend){
+    const int lx = 4, ly = cy - R - 4, lw = W - 8, lh = 5 * 13 + 3 * 11 + 8;
+    canvas.fillRoundRect(lx, ly, lw, lh, 4, COL_BG); canvas.drawRoundRect(lx, ly, lw, lh, 4, COL_ACCENT);
+    canvas.setTextDatum(middle_left);
+    int y = ly + 10;
+    for (int s = 0; s < 5; s++, y += 13){
+      satMark(lx + 12, y, s, SYS_COL[s], true);
+      canvas.setTextColor(SYS_COL[s], COL_BG); canvas.drawString(SYS_NAME[s], lx + 24, y);
+    }
+    canvas.setTextColor(COL_MUTED, COL_BG);
+    canvas.drawString("pieno = usato nel fix", lx + 6, y); y += 11;
+    canvas.drawString("vuoto = solo ricevuto", lx + 6, y); y += 11;
+    canvas.drawString("colore = segnale", lx + 6, y);
+    canvas.setTextDatum(middle_center);
+  }
 }
 
 void renderGpsPos(int y0){
@@ -3844,6 +3885,9 @@ void gpsDiag(){
   Serial.printf("RF ant=%s snrMax=%d sat>=30dB=%d conSegnale=%d ttff=%lus (da %lus)\n", gpsAnt, snrMax, n30, nSig,
     (unsigned long)(gpsTtff / 1000), (unsigned long)((millis() - gpsT0) / 1000));
   Serial.printf("AID %s last=%d %.5f %.5f risposta=%s\n", gpsAidState, lastOk, lastLat, lastLon, casicLast);
+  int cnt[5] = {0,0,0,0,0}; for (int i = 0; i < gSatN; i++) cnt[gSats[i].sys]++;
+  Serial.printf("MOD sw=%s ic=%s sat GPS=%d GLO=%d GAL=%d BDS=%d altri=%d pdop=%.1f vdop=%.1f\n", gpsSw[0] ? gpsSw : "?", gpsIc[0] ? gpsIc : "?",
+    cnt[0], cnt[1], cnt[2], cnt[3], cnt[4], gpsPdop(), gpsVdop());
   Serial.printf("LOOP count=%lu max=%lums (%lus fa) heap=%u up=%lus\n", (unsigned long)loopCount, (unsigned long)loopMaxMs,
     (unsigned long)((millis() - loopMaxAt) / 1000), (unsigned)ESP.getFreeHeap(), (unsigned long)(millis() / 1000));
   loopMaxMs = 0;
@@ -3891,7 +3935,10 @@ void gpsTap(){
       else if (!gps.location.isValid()) gpsSyncState = "serve il fix GPS";
       else { wptSet(true, gps.location.lat(), gps.location.lng()); gpsSyncState = "punto salvato!"; M5.Speaker.tone(2600, 60); }
     } else { gpsArmAt = millis(); gpsSyncState = gpsView == GV_STAT ? "tocca ancora: riavvia" : "tocca ancora: conferma"; }
-  } else if (gpsView != GV_SKY) gpsTimeSync();
+  } else if (gpsView == GV_SKY){
+    static uint32_t lastTap = 0;   // doppio tocco = due tocchi entro 400 ms
+    if (lastTap && millis() - lastTap < 400){ gpsSkyLegend = !gpsSkyLegend; lastTap = 0; } else lastTap = millis();
+  } else gpsTimeSync();
 }
 // ================= PAGINA METEO: ORA / PROSSIME ORE / PROSSIMI GIORNI =================
 const char* WX_VIEW[] = { "ORA", "PROSSIME ORE", "PROSSIMI GIORNI" };
