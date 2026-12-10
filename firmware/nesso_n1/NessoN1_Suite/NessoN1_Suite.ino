@@ -623,6 +623,7 @@ TinyGPSPlus gps;
 TinyGPSCustom gsaFixP(gps, "GPGSA", 2),  gsaFixN(gps, "GNGSA", 2);
 TinyGPSCustom gsaPdopP(gps, "GPGSA", 15), gsaPdopN(gps, "GNGSA", 15);
 TinyGPSCustom gsaVdopP(gps, "GPGSA", 17), gsaVdopN(gps, "GNGSA", 17);
+TinyGPSCustom ggaQualP(gps, "GPGGA", 6),  ggaQualN(gps, "GNGGA", 6);   // qualita' del fix: 1 GPS, 2 DGPS/SBAS...
 bool     gpsReady = false;
 uint32_t gpsLastChar = 0;    // millis() dell'ultimo byte ricevuto -> "modulo collegato?"
 uint32_t gpsCharCount = 0;
@@ -640,7 +641,7 @@ struct GSat { uint8_t sys; uint8_t prn; int8_t el; int16_t az; int8_t snr; bool 
 GSat gSats[MAX_SATS]; int gSatN = 0;
 uint16_t gUsed[24]; int gUsedN = 0; uint32_t gUsedAt = 0;   // PRN usati (GSA, anche piu' frasi di fila)
 char     nmeaBuf[100]; int nmeaLen = 0;
-const char* SYS_NAME[] = { "GPS", "GLONASS", "Galileo", "BeiDou", "altro" };
+const char* SYS_NAME[] = { "GPS", "GLONASS", "Galileo", "BeiDou", "SBAS/altro" };
 const uint16_t SYS_COL[] = { 0x5DDF, 0xFD20, 0x87F0, 0xF81F, 0xBDF7 };
 
 int nmeaSys(const char* tk){   // "GP" "GL" "GA" "GB"/"BD" ...
@@ -656,7 +657,9 @@ int nmeaFields(char* s, char* f[], int maxF){
   for (char* p = s; *p && n < maxF; p++) if (*p == ','){ *p = 0; f[n++] = p + 1; }
   return n;
 }
+int sbasSys(int sys, int prn){ return sys == 0 && prn >= 33 && prn <= 64 ? 4 : sys; }   // PRN 33-64 su talker GP = SBAS (EGNOS: PRN reale +87)
 void gsvSat(int sys, int prn, const char* el, const char* az, const char* snr){
+  sys = sbasSys(sys, prn);
   if (prn <= 0) return;
   int i = 0;
   while (i < gSatN && !(gSats[i].sys == sys && gSats[i].prn == prn)) i++;
@@ -691,7 +694,7 @@ void nmeaLine(char* line){   // line = "GPGSV,3,1,11,..." (checksum gia' verific
     if (n > 18 && *f[18]){ int id = atoi(f[18]); sys = id == 1 ? 0 : id == 2 ? 1 : id == 3 ? 2 : id == 4 ? 3 : 4; }
     for (int k = 3; k <= 14 && k < n; k++){
       int prn = atoi(f[k]);
-      if (prn > 0 && gUsedN < 24) gUsed[gUsedN++] = (uint16_t)(sys << 8 | prn);
+      if (prn > 0 && gUsedN < 24) gUsed[gUsedN++] = (uint16_t)(sbasSys(sys, prn) << 8 | prn);
     }
   } else if (!strncmp(type, "TXT", 3) && n > 4){
     if (!strncmp(f[4], "ANTENNA ", 8)) strlcpy(gpsAnt, f[4] + 8, sizeof(gpsAnt));
@@ -883,6 +886,11 @@ int  gpsFixType(){   // 1=nessun fix, 2=2D, 3=3D (0 = sconosciuto/non ancora ric
   if (gsaFixN.isValid()) return atoi(gsaFixN.value());
   if (gsaFixP.isValid()) return atoi(gsaFixP.value());
   return gps.location.isValid() ? 2 : 0;   // stima grezza se la frase GSA non e' ancora arrivata
+}
+int  gpsQual(){ if (ggaQualN.isValid()) return atoi(ggaQualN.value()); if (ggaQualP.isValid()) return atoi(ggaQualP.value()); return -1; }
+const char* gpsQualName(int q){
+  switch (q){ case 0: return "nessuno"; case 1: return "GPS"; case 2: return "DGPS/SBAS"; case 3: return "PPS";
+    case 4: return "RTK"; case 5: return "RTK-float"; case 6: return "stimato"; default: return "?"; }
 }
 float gpsPdop(){ if (gsaPdopN.isValid()) return atof(gsaPdopN.value()); if (gsaPdopP.isValid()) return atof(gsaPdopP.value()); return -1; }
 float gpsVdop(){ if (gsaVdopN.isValid()) return atof(gsaVdopN.value()); if (gsaVdopP.isValid()) return atof(gsaVdopP.value()); return -1; }
@@ -3445,6 +3453,8 @@ void renderGpsStat(int y0){
   canvas.setTextFont(&fonts::Font4); canvas.setTextColor(fixCol, COL_BG);
   canvas.drawString(fixLbl, W/2, y0+30);
   canvas.setTextFont(&fonts::Font0);
+  int q = gpsQual();   // sotto FIX 3D: tipo di correzione (DGPS/SBAS = EGNOS attivo)
+  if (q >= 0){ canvas.setTextColor(q == 2 || q == 4 ? TFT_GREEN : q == 6 ? TFT_ORANGE : COL_MUTED, COL_BG); canvas.drawString(gpsQualName(q), W/2, y0+46); }
   char b[24]; int y = y0+56;
   satPrune();
   snprintf(b, sizeof(b), "%d/%d/%d", satUsedCount(), satHeardCount(), gSatN); gpsRow(y, "Usati/ricev./tot", b); y += 15;
@@ -3455,12 +3465,12 @@ void renderGpsStat(int y0){
   snprintf(b, sizeof(b), "%s/%s", pd>=0?String(pd,1).c_str():"---", vd>=0?String(vd,1).c_str():"---");
   gpsRow(y, "PDOP/VDOP", b); y += 15;   // una riga sola: sotto devono starci FW modulo e costellazioni
   gpsRow(y, "Antenna", gpsAnt, !strcmp(gpsAnt, "OK") ? TFT_GREEN : !strcmp(gpsAnt, "?") ? COL_MUTED : TFT_RED); y += 15;
-  if (gpsTtff) snprintf(b, sizeof(b), "%lus", (unsigned long)(gpsTtff / 1000)); else snprintf(b, sizeof(b), "--- (%lus)", (unsigned long)((millis() - gpsT0) / 1000));
+  if (gpsTtff) snprintf(b, sizeof(b), "%lus", (unsigned long)((gpsTtff + 999) / 1000)); else snprintf(b, sizeof(b), "--- (%lus)", (unsigned long)((millis() - gpsT0) / 1000));
   gpsRow(y, "1o fix", b); y += 15;
   // quanti satelliti per costellazione
   if (gpsSw[0]){ const char* v = strrchr(gpsSw, ','); gpsRow(y, "FW modulo", v ? v + 1 : gpsSw, COL_MUTED); y += 15; }
   // satelliti per costellazione in una riga: "GPS/GLO/BDS  11/1/2"
-  static const char* AB[5] = { "GPS", "GLO", "GAL", "BDS", "alt" };
+  static const char* AB[5] = { "GPS", "GLO", "GAL", "BDS", "SBS" };
   int cnt[5] = {0,0,0,0,0}; for (int i = 0; i < gSatN; i++) cnt[gSats[i].sys]++;
   char lb[24] = "", vb[24] = "";
   for (int s = 0; s < 5; s++) if (cnt[s]){
@@ -3902,11 +3912,11 @@ void gpsDiag(){
   satPrune();   // senza pagina GPS/app aperta nessuno toglie i satelliti spariti: le statistiche sarebbero vecchie
   int snrMax, n30, nSig; satSnrStats(snrMax, n30, nSig);
   Serial.printf("RF ant=%s snrMax=%d sat>=30dB=%d conSegnale=%d ttff=%lus (da %lus)\n", gpsAnt, snrMax, n30, nSig,
-    (unsigned long)(gpsTtff / 1000), (unsigned long)((millis() - gpsT0) / 1000));
+    (unsigned long)((gpsTtff + 999) / 1000), (unsigned long)((millis() - gpsT0) / 1000));
   Serial.printf("AID %s last=%d %.5f %.5f risposta=%s\n", gpsAidState, lastOk, lastLat, lastLon, casicLast);
   int cnt[5] = {0,0,0,0,0}; for (int i = 0; i < gSatN; i++) cnt[gSats[i].sys]++;
-  Serial.printf("MOD sw=%s ic=%s sat GPS=%d GLO=%d GAL=%d BDS=%d altri=%d pdop=%.1f vdop=%.1f\n", gpsSw[0] ? gpsSw : "?", gpsIc[0] ? gpsIc : "?",
-    cnt[0], cnt[1], cnt[2], cnt[3], cnt[4], gpsPdop(), gpsVdop());
+  Serial.printf("MOD sw=%s ic=%s sat GPS=%d GLO=%d GAL=%d BDS=%d SBAS/altri=%d pdop=%.1f vdop=%.1f fix=%s\n", gpsSw[0] ? gpsSw : "?", gpsIc[0] ? gpsIc : "?",
+    cnt[0], cnt[1], cnt[2], cnt[3], cnt[4], gpsPdop(), gpsVdop(), gpsQualName(gpsQual()));
   Serial.printf("LOOP count=%lu max=%lums (%lus fa) heap=%u up=%lus\n", (unsigned long)loopCount, (unsigned long)loopMaxMs,
     (unsigned long)((millis() - loopMaxAt) / 1000), (unsigned)ESP.getFreeHeap(), (unsigned long)(millis() / 1000));
   loopMaxMs = 0;
@@ -4459,12 +4469,12 @@ void appGpsPush(){
   int snrMax, n30, nSig; satSnrStats(snrMax, n30, nSig);
   size_t l = strlen(b);
   snprintf(b + l, sizeof(b) - l, "\t%s\t%d\t%d\t%d\t%lu\t%lu\t%.3s", gpsAnt, snrMax, n30, nSig,
-    (unsigned long)(gpsTtff / 1000), (unsigned long)((millis() - gpsT0) / 1000), strncmp(casicLast, "nessuna", 7) ? casicLast : "-");
+    (unsigned long)((gpsTtff + 999) / 1000), (unsigned long)((millis() - gpsT0) / 1000), strncmp(casicLast, "nessuna", 7) ? casicLast : "-");
   appEvt(String(b));
   // gmod: versione del modulo e DOP (riga a parte: la "gps" e' gia' vicina ai 247 byte di una notifica)
   char m[120];
   float pd = gpsPdop(), vd = gpsVdop();
-  snprintf(m, sizeof(m), "gmod\t%s\t%s\t%.1f\t%.1f", gpsSw[0] ? gpsSw : "-", gpsIc[0] ? gpsIc : "-", pd, vd);
+  snprintf(m, sizeof(m), "gmod\t%s\t%s\t%.1f\t%.1f\t%s", gpsSw[0] ? gpsSw : "-", gpsIc[0] ? gpsIc : "-", pd, vd, gpsQualName(gpsQual()));   // campo 5: tipo di fix (app 1.3.3)
   appEvt(String(m));
   // gsat sys,prn,elev,snr,usato,azimut;... ordinati per SNR, a blocchi di 12 per stare in una notifica BLE (MTU 247):
   // il primo blocco e' "gsat" (le app 1.3.1 leggono solo questo e i primi 5 campi), i successivi "gsat+"

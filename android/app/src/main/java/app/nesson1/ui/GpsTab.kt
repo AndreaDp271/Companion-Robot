@@ -192,6 +192,8 @@ private fun GpsDiagSection(vm: MainViewModel, info: GpsInfo) {
             if (info.aid == "ACK") Good else Warn)
         val mod by vm.gmod.collectAsState()
         mod?.let { m ->
+            if (m.fix.isNotEmpty()) InfoRow("Tipo di fix", if (m.fix == "DGPS/SBAS") "DGPS/SBAS (EGNOS)" else m.fix,
+                when (m.fix) { "DGPS/SBAS", "RTK" -> Good; "GPS" -> MaterialTheme.colorScheme.onSurface; "stimato" -> Warn; else -> Muted })
             if (m.sw.isNotEmpty()) InfoRow("Firmware modulo", m.sw.substringAfterLast(',') + "  (" + m.sw.substringBefore(',') + ")")
             fun dop(d: Double) = if (d < 0) "–" else String.format(Locale.ITALY, "%.1f", d)
             InfoRow("PDOP / VDOP", "${dop(m.pdop)} / ${dop(m.vdop)}",
@@ -219,7 +221,7 @@ private fun GpsDiagSection(vm: MainViewModel, info: GpsInfo) {
     }
 }
 
-/** Colori delle costellazioni come sul Nesso (SYS_COL): GPS, GLONASS, Galileo, BeiDou, altro. */
+/** Colori delle costellazioni come sul Nesso (SYS_COL): GPS, GLONASS, Galileo, BeiDou, SBAS/altro. */
 private val SYS_COLORS = listOf(Color(0xFF5ABAFF), Color(0xFFFFA500), Color(0xFF80FF80), Color(0xFFFF40FF), Color(0xFFBDBDBD))
 
 private fun snrColor(snr: Int) = when { snr <= 0 -> Muted; snr >= 35 -> Good; snr >= 30 -> Warn; else -> Bad }

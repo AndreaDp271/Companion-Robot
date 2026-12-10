@@ -104,7 +104,7 @@ data class GSat(val sys: Int, val prn: Int, val elev: Int, val snr: Int, val use
     val sysName get() = SYS_NAMES.getOrElse(sys) { "altro" }
 
     companion object {
-        val SYS_NAMES = listOf("GPS", "GLONASS", "Galileo", "BeiDou", "altro")
+        val SYS_NAMES = listOf("GPS", "GLONASS", "Galileo", "BeiDou", "SBAS/altro")
         fun parseList(s: String?): List<GSat> = s.orEmpty().split(';').mapNotNull { e ->
             val p = e.split(',')
             if (p.size < 5) null
@@ -115,11 +115,12 @@ data class GSat(val sys: Int, val prn: Int, val elev: Int, val snr: Int, val use
     }
 }
 
-/** Riga "gmod" (firmware 1.8.2): versione del modulo GPS e DOP; pdop/vdop < 0 = non disponibile. */
-data class GpsMod(val sw: String, val ic: String, val pdop: Double, val vdop: Double) {
+/** Riga "gmod" (firmware 1.8.2): versione del modulo GPS e DOP; pdop/vdop < 0 = non disponibile.
+ *  fix = tipo di fix dalla GGA ("GPS", "DGPS/SBAS"...), vuoto con firmware senza il campo. */
+data class GpsMod(val sw: String, val ic: String, val pdop: Double, val vdop: Double, val fix: String = "") {
     companion object {
         fun parse(f: List<String>): GpsMod? = runCatching {
-            GpsMod(f[1].takeIf { it != "-" } ?: "", f[2].takeIf { it != "-" } ?: "", f[3].toDouble(), f[4].toDouble())
+            GpsMod(f[1].takeIf { it != "-" } ?: "", f[2].takeIf { it != "-" } ?: "", f[3].toDouble(), f[4].toDouble(), f.getOrElse(5) { "" }.takeIf { it != "?" } ?: "")
         }.getOrNull()
     }
 }

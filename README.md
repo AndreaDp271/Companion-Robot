@@ -92,6 +92,7 @@ Il sorgente dell'app è nella cartella [`android/`](android/) (Kotlin + Compose)
 - Seriale (USB, 115200): `#gps` stampa la diagnosi (righe `RF` e `MOD`: antenna, SNR massimo, satelliti sopra 30 dB, per costellazione, PDOP/VDOP); `#pcas <comando>` manda un comando CASIC al modulo (es. `#pcas PCAS02,200` = 5 Hz) e mostra la risposta. All'aperto, SNR sempre sotto 25-30 dB = problema di antenna o cavo.
 - App Android 1.3.1: scheda GPS > **Diagnostica** (antenna, primo fix, SNR massimo, satelliti sopra 30 dB, avvio rapido, barre SNR per satellite) e pulsanti riavvio caldo/freddo del modulo.
 - Nesso 1.8.2 + app 1.3.2: nella Diagnostica anche firmware del modulo, PDOP/VDOP, satelliti per costellazione e **mappa del cielo** con gli stessi simboli del Nesso (doppio tocco = legenda).
+- Nesso 1.8.2 (aggiornamenti) + app 1.3.3: **tipo di fix** (GPS, DGPS/SBAS = correzioni EGNOS attive, stimato) sotto FIX 3D, nella riga seriale `MOD` e nella Diagnostica dell'app; satelliti **SBAS** (PRN 33-64, es. EGNOS) riconosciuti con la croce "SBAS/altro"; in grigio sulla mappa i satelliti ricevuti ma ancora senza posizione.
 
 ## Uso
 
