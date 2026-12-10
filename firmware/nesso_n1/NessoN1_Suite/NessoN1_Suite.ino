@@ -3504,6 +3504,14 @@ void renderGpsSky(int y0){
     if (s.snr <= 0) canvas.fillCircle(x, y, 1, COL_MUTED);                  // solo previsto (almanacco): nessun segnale
     else satMark(x, y, s.sys, c, satUsed(s.sys, s.prn));
   }
+  // in alto a sinistra, in grigio: ricevuti ma senza elevazione/azimut (effemeridi non ancora scaricate)
+  int nopos[5] = {0,0,0,0,0};
+  for (int i = 0; i < gSatN; i++) if (gSats[i].snr > 0 && (gSats[i].el < 0 || gSats[i].az < 0)) nopos[gSats[i].sys]++;
+  canvas.setTextDatum(middle_left); canvas.setTextColor(COL_MUTED, COL_BG);
+  for (int s = 0, ly = y0 + 4; s < 5; s++) if (nopos[s]){
+    satMark(5, ly, s, COL_MUTED, false); canvas.drawString(String(nopos[s]), 11, ly); ly += 10;
+  }
+  canvas.setTextDatum(middle_center);
   char b[28]; snprintf(b, sizeof(b), "usati %d  ricevuti %d/%d", satUsedCount(), satHeardCount(), gSatN);
   canvas.setTextColor(TFT_WHITE, COL_BG); canvas.drawString(b, W/2, cy+R+10);
   // barre del segnale, dal piu' forte
@@ -3520,7 +3528,7 @@ void renderGpsSky(int y0){
   }
   canvas.drawFastHLine(4, by, W - 8, COL_LINE);
   if (gpsSkyLegend){
-    const int lx = 4, ly = cy - R - 4, lw = W - 8, lh = 5 * 13 + 3 * 11 + 8;
+    const int lx = 4, ly = cy - R - 4, lw = W - 8, lh = 5 * 13 + 4 * 11 + 8;
     canvas.fillRoundRect(lx, ly, lw, lh, 4, COL_BG); canvas.drawRoundRect(lx, ly, lw, lh, 4, COL_ACCENT);
     canvas.setTextDatum(middle_left);
     int y = ly + 10;
@@ -3531,7 +3539,8 @@ void renderGpsSky(int y0){
     canvas.setTextColor(COL_MUTED, COL_BG);
     canvas.drawString("pieno = usato nel fix", lx + 6, y); y += 11;
     canvas.drawString("vuoto = solo ricevuto", lx + 6, y); y += 11;
-    canvas.drawString("colore = segnale", lx + 6, y);
+    canvas.drawString("colore = segnale", lx + 6, y); y += 11;
+    canvas.drawString("grigio sx = senza pos.", lx + 6, y);
     canvas.setTextDatum(middle_center);
   }
 }
