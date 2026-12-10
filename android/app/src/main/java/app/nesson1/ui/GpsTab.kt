@@ -6,7 +6,9 @@ import android.content.Intent
 import android.graphics.BitmapFactory
 import android.net.Uri
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -42,6 +44,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -49,10 +52,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.Fill
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -75,6 +83,7 @@ import kotlin.math.cos
 import kotlin.math.floor
 import kotlin.math.ln
 import kotlin.math.roundToInt
+import kotlin.math.sin
 import kotlin.math.tan
 
 @Composable
@@ -181,7 +190,24 @@ private fun GpsDiagSection(vm: MainViewModel, info: GpsInfo) {
         InfoRow("Satelliti ≥ 30 dB / con segnale", "${info.sats30} / ${info.satsSignal}", if (info.sats30 >= 4) Good else Warn)
         InfoRow("Avvio rapido", when (info.aid) { "ACK" -> "accettato"; "NAK" -> "rifiutato"; else -> "nessuna risposta" },
             if (info.aid == "ACK") Good else Warn)
+        val mod by vm.gmod.collectAsState()
+        mod?.let { m ->
+            if (m.sw.isNotEmpty()) InfoRow("Firmware modulo", m.sw.substringAfterLast(',') + "  (" + m.sw.substringBefore(',') + ")")
+            fun dop(d: Double) = if (d < 0) "–" else String.format(Locale.ITALY, "%.1f", d)
+            InfoRow("PDOP / VDOP", "${dop(m.pdop)} / ${dop(m.vdop)}",
+                when { m.pdop < 0 -> Muted; m.pdop < 3 -> Good; m.pdop < 6 -> Warn; else -> Bad })
+        }
         if (sats.isNotEmpty()) {
+            // satelliti in vista per costellazione, col simbolo usato anche sul Nesso
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                sats.groupingBy { it.sys.coerceIn(0, 4) }.eachCount().toSortedMap().forEach { (sys, n) ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        SatSymbol(sys, SYS_COLORS[sys])
+                        Text(" ${GSat.SYS_NAMES[sys]} $n", color = SYS_COLORS[sys], fontSize = 13.sp)
+                    }
+                }
+            }
+            if (sats.any { it.az >= 0 }) { HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant); SkyMap(sats) }
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             sats.forEach { SatBar(it) }
             Text("Linea = 30 dB. Grigio = previsto ma non ricevuto. Pieno = usato nel fix.", color = Muted, style = MaterialTheme.typography.bodySmall)
@@ -193,11 +219,83 @@ private fun GpsDiagSection(vm: MainViewModel, info: GpsInfo) {
     }
 }
 
+/** Colori delle costellazioni come sul Nesso (SYS_COL): GPS, GLONASS, Galileo, BeiDou, altro. */
+private val SYS_COLORS = listOf(Color(0xFF5ABAFF), Color(0xFFFFA500), Color(0xFF80FF80), Color(0xFFFF40FF), Color(0xFFBDBDBD))
+
+private fun snrColor(snr: Int) = when { snr <= 0 -> Muted; snr >= 35 -> Good; snr >= 30 -> Warn; else -> Bad }
+
+/** Simbolo della costellazione, come sul Nesso: GPS cerchio, GLONASS quadrato, Galileo rombo, BeiDou triangolo, altro croce. */
+private fun DrawScope.satShape(sys: Int, c: Offset, r: Float, col: Color, fill: Boolean) {
+    val style = if (fill) Fill else Stroke(1.5.dp.toPx())
+    when (sys) {
+        0 -> drawCircle(col, r, c, style = style)
+        1 -> drawRect(col, Offset(c.x - r * 0.9f, c.y - r * 0.9f), Size(r * 1.8f, r * 1.8f), style = style)
+        2 -> drawPath(Path().apply {
+            moveTo(c.x, c.y - r * 1.25f); lineTo(c.x + r * 1.25f, c.y); lineTo(c.x, c.y + r * 1.25f); lineTo(c.x - r * 1.25f, c.y); close()
+        }, col, style = style)
+        3 -> drawPath(Path().apply {
+            moveTo(c.x, c.y - r * 1.2f); lineTo(c.x + r * 1.2f, c.y + r); lineTo(c.x - r * 1.2f, c.y + r); close()
+        }, col, style = style)
+        else -> {
+            drawLine(col, Offset(c.x - r, c.y - r), Offset(c.x + r, c.y + r), 1.5.dp.toPx())
+            drawLine(col, Offset(c.x - r, c.y + r), Offset(c.x + r, c.y - r), 1.5.dp.toPx())
+        }
+    }
+}
+
+@Composable
+private fun SatSymbol(sys: Int, color: Color, fill: Boolean = true) {
+    Canvas(Modifier.size(12.dp)) { satShape(sys, center, size.minDimension / 2.6f, color, fill) }
+}
+
+/** Mappa del cielo come la vista CIELO del Nesso: centro = zenit, bordo = orizzonte, nord in alto.
+ *  Doppio tocco mostra/nasconde la legenda. */
+@Composable
+private fun SkyMap(sats: List<GSat>) {
+    var legend by rememberSaveable { mutableStateOf(false) }
+    val line = MaterialTheme.colorScheme.outlineVariant
+    Box(
+        Modifier.fillMaxWidth().aspectRatio(1f)
+            .pointerInput(Unit) { detectTapGestures(onDoubleTap = { legend = !legend }) }
+    ) {
+        Canvas(Modifier.fillMaxSize()) {
+            val r0 = size.minDimension / 2 - 14.dp.toPx()
+            val c = center
+            listOf(1f, 2f / 3, 1f / 3).forEach { drawCircle(line, r0 * it, c, style = Stroke(1.dp.toPx())) }   // 0, 30, 60 gradi
+            drawLine(line, Offset(c.x - r0, c.y), Offset(c.x + r0, c.y), 1.dp.toPx())
+            drawLine(line, Offset(c.x, c.y - r0), Offset(c.x, c.y + r0), 1.dp.toPx())
+            sats.forEach { s ->
+                if (s.elev < 0 || s.az < 0) return@forEach
+                val r = r0 * (90 - s.elev.coerceIn(0, 90)) / 90f
+                val a = Math.toRadians(s.az.toDouble())
+                val p = Offset(c.x + r * sin(a).toFloat(), c.y - r * cos(a).toFloat())
+                if (s.snr <= 0) drawCircle(Muted, 2.dp.toPx(), p)   // solo previsto: nessun segnale
+                else satShape(s.sys, p, 6.dp.toPx(), snrColor(s.snr), s.used)
+            }
+        }
+        Text("N", Modifier.align(Alignment.TopCenter), color = Muted, fontSize = 12.sp)
+        if (legend) Surface(Modifier.align(Alignment.Center), shape = RoundedCornerShape(10.dp), tonalElevation = 6.dp, shadowElevation = 4.dp) {
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                GSat.SYS_NAMES.forEachIndexed { i, name ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        SatSymbol(i, SYS_COLORS[i]); Spacer(Modifier.width(8.dp)); Text(name, color = SYS_COLORS[i], fontSize = 13.sp)
+                    }
+                }
+                Text("pieno = usato nel fix\nvuoto = solo ricevuto\ncolore = segnale (verde ≥ 35, giallo ≥ 30, rosso < 30 dB)\npuntino grigio = previsto, senza segnale",
+                    color = Muted, style = MaterialTheme.typography.bodySmall)
+            }
+        }
+    }
+    Text("Doppio tocco sulla mappa: legenda", color = Muted, style = MaterialTheme.typography.bodySmall)
+}
+
 @Composable
 private fun SatBar(s: GSat) {
-    val col = when { s.snr <= 0 -> Muted; s.snr >= 35 -> Good; s.snr >= 30 -> Warn; else -> Bad }
+    val col = snrColor(s.snr)
     val line = MaterialTheme.colorScheme.outline
     Row(verticalAlignment = Alignment.CenterVertically) {
+        SatSymbol(s.sys.coerceIn(0, 4), SYS_COLORS[s.sys.coerceIn(0, 4)])
+        Spacer(Modifier.width(4.dp))
         Text("${s.sysName.take(3)} ${s.prn}", fontSize = 12.sp, modifier = Modifier.width(64.dp))
         Canvas(Modifier.weight(1f).height(12.dp)) {
             val f = (s.snr.coerceIn(0, 50) / 50f) * size.width

@@ -68,7 +68,7 @@
 #define OWM_API_KEY ""
 #endif
 #define TZ_INFO    "CET-1CEST,M3.5.0,M10.5.0/3"   // ora legale Italia
-#define FW_VERSION "1.8.1"   // riportata all'app Android "Nesso N1" (servizio BLE di controllo)
+#define FW_VERSION "1.8.2"   // riportata all'app Android "Nesso N1" (servizio BLE di controllo)
 
 #include <M5Unified.h>
 #include <WiFi.h>
@@ -4443,16 +4443,23 @@ void appGpsPush(){
   snprintf(b + l, sizeof(b) - l, "\t%s\t%d\t%d\t%d\t%lu\t%lu\t%.3s", gpsAnt, snrMax, n30, nSig,
     (unsigned long)(gpsTtff / 1000), (unsigned long)((millis() - gpsT0) / 1000), strncmp(casicLast, "nessuna", 7) ? casicLast : "-");
   appEvt(String(b));
-  // gsat sys,prn,elev,snr,usato;... ordinati per SNR
-  // shortcut: max 16 satelliti per stare in una notifica BLE (MTU 247), basta per la diagnosi
+  // gmod: versione del modulo e DOP (riga a parte: la "gps" e' gia' vicina ai 247 byte di una notifica)
+  char m[120];
+  float pd = gpsPdop(), vd = gpsVdop();
+  snprintf(m, sizeof(m), "gmod\t%s\t%s\t%.1f\t%.1f", gpsSw[0] ? gpsSw : "-", gpsIc[0] ? gpsIc : "-", pd, vd);
+  appEvt(String(m));
+  // gsat sys,prn,elev,snr,usato,azimut;... ordinati per SNR, a blocchi di 12 per stare in una notifica BLE (MTU 247):
+  // il primo blocco e' "gsat" (le app 1.3.1 leggono solo questo e i primi 5 campi), i successivi "gsat+"
   int idx[MAX_SATS]; for (int i = 0; i < gSatN; i++) idx[i] = i;
   std::sort(idx, idx + gSatN, [](int a, int c){ return gSats[a].snr > gSats[c].snr; });
-  String g = "gsat\t";
-  for (int k = 0; k < gSatN && k < 16; k++){
-    const GSat& t = gSats[idx[k]];
-    g += String(t.sys) + "," + t.prn + "," + t.el + "," + t.snr + "," + (satUsed(t.sys, t.prn) ? 1 : 0) + ";";
+  for (int k0 = 0; k0 == 0 || k0 < gSatN; k0 += 12){
+    String g = k0 == 0 ? "gsat\t" : "gsat+\t";
+    for (int k = k0; k < gSatN && k < k0 + 12; k++){
+      const GSat& t = gSats[idx[k]];
+      g += String(t.sys) + "," + t.prn + "," + t.el + "," + t.snr + "," + (satUsed(t.sys, t.prn) ? 1 : 0) + "," + t.az + ";";
+    }
+    appEvt(g);
   }
-  appEvt(g);
 }
 
 // ---- LoRa per l'app (scheda LoRa): righe TAB ----

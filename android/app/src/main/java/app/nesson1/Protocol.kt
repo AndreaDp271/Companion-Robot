@@ -98,16 +98,29 @@ data class GpsInfo(
     }
 }
 
-/** Un satellite della riga "gsat" (sys,prn,elev,snr,usato;...). snr <= 0 = previsto ma non ricevuto. */
-data class GSat(val sys: Int, val prn: Int, val elev: Int, val snr: Int, val used: Boolean) {
-    val sysName get() = listOf("GPS", "GLONASS", "Galileo", "BeiDou").getOrElse(sys) { "altro" }
+/** Un satellite delle righe "gsat"/"gsat+" (sys,prn,elev,snr,usato[,azimut];...). snr <= 0 = previsto ma non ricevuto.
+ *  azimut dal firmware 1.8.2 (-1 = sconosciuto). */
+data class GSat(val sys: Int, val prn: Int, val elev: Int, val snr: Int, val used: Boolean, val az: Int = -1) {
+    val sysName get() = SYS_NAMES.getOrElse(sys) { "altro" }
 
     companion object {
+        val SYS_NAMES = listOf("GPS", "GLONASS", "Galileo", "BeiDou", "altro")
         fun parseList(s: String?): List<GSat> = s.orEmpty().split(';').mapNotNull { e ->
             val p = e.split(',')
             if (p.size < 5) null
-            else runCatching { GSat(p[0].toInt(), p[1].toInt(), p[2].toInt(), p[3].toInt(), p[4] == "1") }.getOrNull()
+            else runCatching {
+                GSat(p[0].toInt(), p[1].toInt(), p[2].toInt(), p[3].toInt(), p[4] == "1", p.getOrNull(5)?.toIntOrNull() ?: -1)
+            }.getOrNull()
         }
+    }
+}
+
+/** Riga "gmod" (firmware 1.8.2): versione del modulo GPS e DOP; pdop/vdop < 0 = non disponibile. */
+data class GpsMod(val sw: String, val ic: String, val pdop: Double, val vdop: Double) {
+    companion object {
+        fun parse(f: List<String>): GpsMod? = runCatching {
+            GpsMod(f[1].takeIf { it != "-" } ?: "", f[2].takeIf { it != "-" } ?: "", f[3].toDouble(), f[4].toDouble())
+        }.getOrNull()
     }
 }
 

@@ -51,6 +51,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val gps = _gps.asStateFlow()
     private val _gsats = MutableStateFlow<List<GSat>>(emptyList())
     val gsats = _gsats.asStateFlow()
+    private val _gmod = MutableStateFlow<GpsMod?>(null)
+    val gmod = _gmod.asStateFlow()
     private var gpsJob: Job? = null
 
     // LoRa / Meshtastic (scheda LoRa)
@@ -109,6 +111,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
             "gps" -> GpsInfo.parse(f)?.let { _gps.value = it }
             "gsat" -> _gsats.value = GSat.parseList(f.getOrNull(1))
+            "gsat+" -> _gsats.value = _gsats.value + GSat.parseList(f.getOrNull(1))   // blocchi successivi (firmware 1.8.2)
+            "gmod" -> GpsMod.parse(f)?.let { _gmod.value = it }
             "place?" -> {   // il Nesso (GPS > COMUNE) chiede in che comune si trova
                 val la = f.getOrNull(1)?.toDoubleOrNull(); val lo = f.getOrNull(2)?.toDoubleOrNull()
                 if (la != null && lo != null) answerPlace(la, lo)
