@@ -84,6 +84,13 @@ L'app Android 1.3.0 risponde al Nesso quando chiede il comune fuori dall'Italia 
 
 Il sorgente dell'app è nella cartella [`android/`](android/) (Kotlin + Compose): `cd android` e `gradlew assembleDebug`, l'APK esce in `android/app/build/outputs/apk/debug/`.
 
+### Nesso N1: diagnosi GPS (1.8.1)
+
+- **GPS > STATO**: stato dell'antenna (OK / OPEN / SHORT), tempo al primo fix e versione firmware del modulo.
+- **GPS > CIELO**: un simbolo per costellazione (GPS cerchio, GLONASS quadrato, Galileo rombo, BeiDou triangolo); doppio tocco = legenda.
+- Il modulo parte con GPS + BeiDou + GLONASS. Galileo è già gestito, ma il firmware URANUS5 del modulo AT6558 non lo attiva.
+- Seriale (USB, 115200): `#gps` stampa la diagnosi (righe `RF` e `MOD`: antenna, SNR massimo, satelliti sopra 30 dB, per costellazione, PDOP/VDOP); `#pcas <comando>` manda un comando CASIC al modulo (es. `#pcas PCAS02,200` = 5 Hz) e mostra la risposta. All'aperto, SNR sempre sotto 25-30 dB = problema di antenna o cavo.
+
 ## Uso
 
 Compare un'icona vicino all'orologio (se non la vedi, guarda nella freccia `^` delle icone nascoste). Col tasto destro trovi:

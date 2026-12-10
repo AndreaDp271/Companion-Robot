@@ -68,7 +68,7 @@
 #define OWM_API_KEY ""
 #endif
 #define TZ_INFO    "CET-1CEST,M3.5.0,M10.5.0/3"   // ora legale Italia
-#define FW_VERSION "1.8.0"   // riportata all'app Android "Nesso N1" (servizio BLE di controllo)
+#define FW_VERSION "1.8.1"   // riportata all'app Android "Nesso N1" (servizio BLE di controllo)
 
 #include <M5Unified.h>
 #include <WiFi.h>
@@ -3881,6 +3881,7 @@ void gpsDiag(){
     (unsigned long)gps.passedChecksum(), (unsigned long)gps.failedChecksum());
   Serial.printf("PLACE name=%s src=%s state=%s busy=%d ask=%lu tried=%lus fa app=%d ble=%d usb=%d\n", plName.c_str(), plSrc.c_str(), plState.c_str(),
     plBusy, (unsigned long)plAskAt, (unsigned long)(plTriedAt ? (millis() - plTriedAt) / 1000 : 0), appListening(), bleConnected, gUsb);
+  satPrune();   // senza pagina GPS/app aperta nessuno toglie i satelliti spariti: le statistiche sarebbero vecchie
   int snrMax, n30, nSig; satSnrStats(snrMax, n30, nSig);
   Serial.printf("RF ant=%s snrMax=%d sat>=30dB=%d conSegnale=%d ttff=%lus (da %lus)\n", gpsAnt, snrMax, n30, nSig,
     (unsigned long)(gpsTtff / 1000), (unsigned long)((millis() - gpsT0) / 1000));
