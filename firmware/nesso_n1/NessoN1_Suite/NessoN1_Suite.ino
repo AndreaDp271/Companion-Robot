@@ -841,6 +841,7 @@ void gpsPcas(const char* body){
   uint8_t cs = 0; for (const char* q = body; *q; q++) cs ^= (uint8_t)*q;
   gpsSerial.printf("$%s*%02X\r\n", body, cs);
 }
+extern char casicLast[40];   // definita piu' sotto, con il parser CASIC
 void gpsReset(int mode){
   if (!gpsReady) return;
   char b[16]; snprintf(b, sizeof(b), "PCAS10,%d", constrain(mode, 0, 3));
@@ -848,6 +849,7 @@ void gpsReset(int mode){
   satPrune(); gSatN = 0; gUsedN = 0;
   gpsT0 = millis(); gpsTtff = 0;
   gpsAidAt = millis() + 1500;
+  strlcpy(casicLast, "nessuna risposta", sizeof(casicLast));   // la risposta vecchia non vale per il nuovo AID
 }
 void gpsInit(){
   if (gpsReady) return;
