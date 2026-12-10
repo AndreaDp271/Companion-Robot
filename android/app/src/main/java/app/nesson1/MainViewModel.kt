@@ -49,6 +49,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     // GPS del Nesso (scheda GPS)
     private val _gps = MutableStateFlow<GpsInfo?>(null)
     val gps = _gps.asStateFlow()
+    private val _gsats = MutableStateFlow<List<GSat>>(emptyList())
+    val gsats = _gsats.asStateFlow()
     private var gpsJob: Job? = null
 
     // LoRa / Meshtastic (scheda LoRa)
@@ -106,6 +108,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 else "Non si connette: ${f.getOrNull(2) ?: "errore"}"
             }
             "gps" -> GpsInfo.parse(f)?.let { _gps.value = it }
+            "gsat" -> _gsats.value = GSat.parseList(f.getOrNull(1))
             "place?" -> {   // il Nesso (GPS > COMUNE) chiede in che comune si trova
                 val la = f.getOrNull(1)?.toDoubleOrNull(); val lo = f.getOrNull(2)?.toDoubleOrNull()
                 if (la != null && lo != null) answerPlace(la, lo)
@@ -223,6 +226,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
     fun gpsRefresh() = ble.send("gps")
+    /** Riavvio del modulo GPS: 0 caldo, 2 freddo (comando CASIC $PCAS10 nel firmware). */
+    fun gpsRestart(mode: Int) { ble.send("gpsrst", mode.toString()); say(if (mode == 0) "GPS: riavvio a caldo" else "GPS: riavvio a freddo") }
 
     /** Geocoder di Android (usa la rete del telefono): comune, sigla/nome provincia, regione. */
     private fun answerPlace(lat: Double, lon: Double) {

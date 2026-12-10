@@ -61,6 +61,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.nesson1.Geo
+import app.nesson1.GSat
 import app.nesson1.GpsInfo
 import app.nesson1.MainViewModel
 import app.nesson1.Proto
@@ -157,9 +158,55 @@ internal fun GpsTab(vm: MainViewModel, withLocation: (() -> Unit) -> Unit) {
         }
     }
 
+    if (info != null && info.module) GpsDiagSection(vm, info)
+
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         OutlinedButton(onClick = { vm.gpsTime() }, enabled = info?.hasFix == true) { Text("Ora dal GPS") }
         OutlinedButton(onClick = { vm.goPage(Proto.PAGE_GPS) }) { Text("Mostra la pagina GPS") }
+    }
+}
+
+// ---------------- diagnostica: antenna, tempo al primo fix, SNR per satellite ----------------
+
+@Composable
+private fun GpsDiagSection(vm: MainViewModel, info: GpsInfo) {
+    val sats by vm.gsats.collectAsState()
+    Section("Diagnostica", "Per il fix servono almeno 4 satelliti sopra 30 dB") {
+        if (info.antenna == null) { Text("Aggiorna il firmware del Nesso per la diagnostica.", color = Muted); return@Section }
+        InfoRow("Antenna", info.antenna, when (info.antenna) { "OK" -> Good; "?" -> Muted; else -> Bad })
+        InfoRow("Primo fix", if (info.ttffSec > 0) "${info.ttffSec} s" else "in attesa (${info.sinceSec} s)",
+            when { info.ttffSec in 1..60 -> Good; info.ttffSec > 60 -> Warn; else -> Muted })
+        InfoRow("SNR massimo", if (info.snrMax > 0) "${info.snrMax} dB" else "–",
+            when { info.snrMax >= 35 -> Good; info.snrMax >= 30 -> Warn; else -> Bad })
+        InfoRow("Satelliti ≥ 30 dB / con segnale", "${info.sats30} / ${info.satsSignal}", if (info.sats30 >= 4) Good else Warn)
+        InfoRow("Avvio rapido", when (info.aid) { "ACK" -> "accettato"; "NAK" -> "rifiutato"; else -> "nessuna risposta" },
+            if (info.aid == "ACK") Good else Warn)
+        if (sats.isNotEmpty()) {
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            sats.forEach { SatBar(it) }
+            Text("Linea = 30 dB. Grigio = previsto ma non ricevuto. Pieno = usato nel fix.", color = Muted, style = MaterialTheme.typography.bodySmall)
+        }
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = { vm.gpsRestart(0) }) { Text("Riavvio caldo") }
+            OutlinedButton(onClick = { vm.gpsRestart(2) }) { Text("Riavvio freddo") }
+        }
+    }
+}
+
+@Composable
+private fun SatBar(s: GSat) {
+    val col = when { s.snr <= 0 -> Muted; s.snr >= 35 -> Good; s.snr >= 30 -> Warn; else -> Bad }
+    val line = MaterialTheme.colorScheme.outline
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text("${s.sysName.take(3)} ${s.prn}", fontSize = 12.sp, modifier = Modifier.width(64.dp))
+        Canvas(Modifier.weight(1f).height(12.dp)) {
+            val f = (s.snr.coerceIn(0, 50) / 50f) * size.width
+            if (s.used) drawRect(col, size = size.copy(width = f))
+            else drawRect(col, size = size.copy(width = f), style = Stroke(1.5.dp.toPx()))
+            val x30 = size.width * 30 / 50f
+            drawLine(line, Offset(x30, 0f), Offset(x30, size.height), 1.dp.toPx())
+        }
+        Text(if (s.snr > 0) "${s.snr}" else "–", fontSize = 12.sp, color = col, modifier = Modifier.width(32.dp).padding(start = 6.dp))
     }
 }
 

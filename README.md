@@ -90,6 +90,7 @@ Il sorgente dell'app è nella cartella [`android/`](android/) (Kotlin + Compose)
 - **GPS > CIELO**: un simbolo per costellazione (GPS cerchio, GLONASS quadrato, Galileo rombo, BeiDou triangolo); doppio tocco = legenda.
 - Il modulo parte con GPS + BeiDou + GLONASS. Galileo è già gestito, ma il firmware URANUS5 del modulo AT6558 non lo attiva.
 - Seriale (USB, 115200): `#gps` stampa la diagnosi (righe `RF` e `MOD`: antenna, SNR massimo, satelliti sopra 30 dB, per costellazione, PDOP/VDOP); `#pcas <comando>` manda un comando CASIC al modulo (es. `#pcas PCAS02,200` = 5 Hz) e mostra la risposta. All'aperto, SNR sempre sotto 25-30 dB = problema di antenna o cavo.
+- App Android 1.3.1: scheda GPS > **Diagnostica** (antenna, primo fix, SNR massimo, satelliti sopra 30 dB, avvio rapido, barre SNR per satellite) e pulsanti riavvio caldo/freddo del modulo.
 
 ## Uso
 

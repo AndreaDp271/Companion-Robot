@@ -78,6 +78,9 @@ data class GpsInfo(
     val used: Int, val visible: Int, val hdop: Double,
     val tripKm: Double, val tripMax: Double, val movingSec: Long,
     val wptOk: Boolean, val wLat: Double, val wLon: Double, val ageSec: Long,
+    // diagnostica (firmware dal 12/2026; null se il firmware e' vecchio)
+    val antenna: String? = null, val snrMax: Int = 0, val sats30: Int = 0, val satsSignal: Int = 0,
+    val ttffSec: Long = 0, val sinceSec: Long = 0, val aid: String = "",
 ) {
     val hasFix get() = fix >= 2 && (lat != 0.0 || lon != 0.0) && ageSec in 0..10
 
@@ -87,8 +90,24 @@ data class GpsInfo(
                 f[1] == "1", f[2].toInt(), f[3].toDouble(), f[4].toDouble(), f[5].toDouble(), f[6].toDouble(),
                 f[7].toDouble(), f[8].toInt(), f[9].toInt(), f[10].toDouble(), f[11].toDouble(), f[12].toDouble(),
                 f[13].toLong(), f[14] == "1", f[15].toDouble(), f[16].toDouble(), f[17].toLong(),
+                f.getOrNull(18), f.getOrNull(19)?.toIntOrNull() ?: 0, f.getOrNull(20)?.toIntOrNull() ?: 0,
+                f.getOrNull(21)?.toIntOrNull() ?: 0, f.getOrNull(22)?.toLongOrNull() ?: 0,
+                f.getOrNull(23)?.toLongOrNull() ?: 0, f.getOrNull(24) ?: "",
             )
         }.getOrNull()
+    }
+}
+
+/** Un satellite della riga "gsat" (sys,prn,elev,snr,usato;...). snr <= 0 = previsto ma non ricevuto. */
+data class GSat(val sys: Int, val prn: Int, val elev: Int, val snr: Int, val used: Boolean) {
+    val sysName get() = listOf("GPS", "GLONASS", "Galileo", "BeiDou").getOrElse(sys) { "altro" }
+
+    companion object {
+        fun parseList(s: String?): List<GSat> = s.orEmpty().split(';').mapNotNull { e ->
+            val p = e.split(',')
+            if (p.size < 5) null
+            else runCatching { GSat(p[0].toInt(), p[1].toInt(), p[2].toInt(), p[3].toInt(), p[4] == "1") }.getOrNull()
+        }
     }
 }
 
