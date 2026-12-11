@@ -18,7 +18,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
-    val ble = NessoBle(app)
+    val ble = NessoBle.get(app)
     private val prefs = app.getSharedPreferences("app", Context.MODE_PRIVATE)
 
     /** Messaggi brevi per la snackbar. */
@@ -328,6 +328,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun companionWeatherAnim(kind: String) { ble.send("phone"); ble.send("comp", "T $kind") }
 
     override fun onCleared() {
-        ble.disconnect()
+        if (!GpsFeed.state.value.on) ble.disconnect()   // col GPS al telefono attivo il collegamento resta
     }
 }

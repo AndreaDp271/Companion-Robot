@@ -2,7 +2,14 @@
 
 package app.nesson1.ui
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import android.graphics.BitmapFactory
 import android.net.Uri
 import androidx.compose.foundation.Canvas
@@ -35,6 +42,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -71,6 +79,8 @@ import androidx.compose.ui.unit.sp
 import app.nesson1.Geo
 import app.nesson1.GSat
 import app.nesson1.GpsInfo
+import app.nesson1.GpsFeed
+import app.nesson1.NessoBle
 import app.nesson1.MainViewModel
 import app.nesson1.Proto
 import kotlinx.coroutines.Dispatchers
@@ -166,6 +176,8 @@ internal fun GpsTab(vm: MainViewModel, withLocation: (() -> Unit) -> Unit) {
             if (info?.wptOk == true) TextButton(onClick = { vm.waypointClear() }) { Text("Cancella", color = Bad) }
         }
     }
+
+    PhoneFeedSection()
 
     if (info != null && info.module) GpsDiagSection(vm, info)
 
@@ -405,5 +417,48 @@ internal fun OsmMap(
         Surface(color = Color(0xCCFFFFFF), shape = RoundedCornerShape(topStart = 6.dp), modifier = Modifier.align(Alignment.BottomEnd)) {
             Text("© OpenStreetMap", color = Color(0xFF333333), fontSize = 10.sp, modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp))
         }
+    }
+}
+
+// ---------------- GPS al telefono (solo da qui: il Nesso non ha un comando suo) ----------------
+
+@Composable
+private fun PhoneFeedSection() {
+    val ctx = LocalContext.current
+    val s by GpsFeed.state.collectAsState()
+    val conn by NessoBle.get(ctx).conn.collectAsState()
+    var err by remember { mutableStateOf<String?>(null) }
+    val notifPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { err = GpsFeed.start(ctx) }
+    Section("GPS al telefono", "Il telefono usa il GPS del Nesso: Maps, navigatore e tutte le altre app") {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(if (s.on) "Attivo" else "Spento", Modifier.weight(1f), fontWeight = FontWeight.Medium,
+                color = if (s.on) Good else Muted)
+            Switch(checked = s.on, onCheckedChange = { on ->
+                err = null
+                if (!on) GpsFeed.stop(ctx)
+                else if (Build.VERSION.SDK_INT >= 33 &&
+                    ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                ) notifPerm.launch(Manifest.permission.POST_NOTIFICATIONS)   // per la notifica fissa del servizio
+                else err = GpsFeed.start(ctx)
+            })
+        }
+        if (s.on) when {
+            conn != NessoBle.Conn.READY -> Text("Nesso non collegato: riprendo appena torna.", color = Warn)
+            s.fix -> Text("Posizione al telefono ±%.0f m · %d satelliti · %d aggiornamenti".format(Locale.ITALY, s.acc, s.sats, s.count), color = Good)
+            else -> Text("In attesa del fix del Nesso (${s.sats} satelliti usati).", color = Warn)
+        }
+        when (err) {
+            null -> {}
+            "MOCK" -> {
+                Text("Android lo permette solo all'app scelta per la posizione fittizia: Opzioni sviluppatore → " +
+                    "«Seleziona app per posizione fittizia» → Nesso N1. Poi riattiva qui.", color = Warn)
+                TextButton(onClick = {
+                    runCatching { ctx.startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+                }) { Text("Apri Opzioni sviluppatore") }
+            }
+            else -> Text(err!!, color = Bad)
+        }
+        if (s.on) Text("Spegnilo quando hai finito: finché è attivo il GPS del telefono è sostituito da quello del Nesso.",
+            color = Muted, style = MaterialTheme.typography.bodySmall)
     }
 }

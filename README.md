@@ -94,6 +94,13 @@ Il sorgente dell'app è nella cartella [`android/`](android/) (Kotlin + Compose)
 - Nesso 1.8.2 + app 1.3.2: nella Diagnostica anche firmware del modulo, PDOP/VDOP, satelliti per costellazione e **mappa del cielo** con gli stessi simboli del Nesso (doppio tocco = legenda).
 - Nesso 1.8.2 (aggiornamenti) + app 1.3.3: **tipo di fix** (GPS, DGPS/SBAS = correzioni EGNOS attive, stimato) sotto FIX 3D, nella riga seriale `MOD` e nella Diagnostica dell'app; satelliti **SBAS** (PRN 33-64, es. EGNOS) riconosciuti con la croce "SBAS/altro"; in grigio sulla mappa i satelliti ricevuti ma ancora senza posizione.
 
+### Nesso N1: GPS al telefono (1.9.0)
+
+- App 1.4.0, scheda GPS > **GPS al telefono**: il telefono usa il GPS del Nesso al posto del suo (Maps, navigatori, tutte le app). Si attiva solo dall'app; sul Nesso non c'è un comando.
+- Il Nesso manda la posizione via BLE una volta al secondo (comando `gpsfeed`, riga `gpsf`). L'app lo rinnova ogni 10 s: se l'app si chiude o il collegamento cade, il Nesso smette da solo dopo 30 s.
+- L'app passa la posizione ad Android come **posizione fittizia** sui provider gps e fused. Va scelta una volta: Opzioni sviluppatore → *Seleziona app per posizione fittizia* → Nesso N1.
+- Una notifica fissa mostra coordinate, precisione e satelliti e ha il pulsante **Ferma**. Senza dati da 10 s (o senza fix) la posizione fittizia si spegne; spegnendo l'interruttore torna il GPS del telefono.
+
 ## Uso
 
 Compare un'icona vicino all'orologio (se non la vedi, guarda nella freccia `^` delle icone nascoste). Col tasto destro trovi:

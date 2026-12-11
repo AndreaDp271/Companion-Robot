@@ -68,7 +68,7 @@
 #define OWM_API_KEY ""
 #endif
 #define TZ_INFO    "CET-1CEST,M3.5.0,M10.5.0/3"   // ora legale Italia
-#define FW_VERSION "1.8.2"   // riportata all'app Android "Nesso N1" (servizio BLE di controllo)
+#define FW_VERSION "1.9.0"   // riportata all'app Android "Nesso N1" (servizio BLE di controllo)
 
 #include <M5Unified.h>
 #include <WiFi.h>
@@ -631,6 +631,7 @@ enum { GV_STAT, GV_SKY, GV_POS, GV_PLACE, GV_TRIP, GV_HOME };   // viste della p
 int      gpsView = GV_STAT;
 const int GPS_VIEWS = 6;
 uint32_t gpsStreamUntil = 0;   // fino a quando mandare la posizione all'app (comando "gps")
+uint32_t gpsFeedUntil = 0;     // GPS del telefono via BLE (comando "gpsfeed", solo dall'app): l'app lo rinnova ogni 10 s
 const char* GPS_VIEW_NAME[] = { "STATO", "CIELO", "POSIZIONE", "COMUNE", "VIAGGIO", "TORNA AL PUNTO" };
 
 // ---- satelliti in vista (frasi GSV) e usati nel fix (frasi GSA) ----
@@ -4425,6 +4426,12 @@ void appCmd(String line){
   else if (c == "phone"){ companionPhoneBeat(); }
   // --- GPS ---
   else if (c == "gps"){ gpsInit(); gpsStreamUntil = millis() + 15000; appGpsPush(); }   // l'app lo ripete finche' guarda
+  else if (c == "gpsfeed"){   // "gpsfeed\t1" attiva (scade dopo 30 s senza rinnovo), "gpsfeed\t0" spegne
+    gpsInit();
+    bool on = n >= 2 && f[1] == "1";
+    gpsFeedUntil = on ? millis() + 30000 : 0;
+    if (!on) appEvt("gpsf\toff");
+  }
   else if (c == "wpt" && n >= 3){
     double la = f[1].toDouble(), lo = f[2].toDouble();
     if (la >= -90 && la <= 90 && lo >= -180 && lo <= 180 && (la != 0 || lo != 0)){ wptSet(true, la, lo); appEvt("ok\twpt"); }
@@ -4448,6 +4455,21 @@ void appCmd(String line){
   else if (appLoraCmd(c, f, n)) { /* LoRa */ }
   else appEvt("err\t" + c + "\tcomando sconosciuto");
   appStatusPush();
+}
+
+// GPS del telefono: riga corta ogni secondo, l'app la passa ad Android come posizione fittizia
+// gpsf fix lat lon alt kmh rotta hdop usati eta_ms   (senza fix: gpsf 0 usati, ogni 5 s)
+void appFeedPush(bool fix){
+  char b[120];
+  if (!fix) snprintf(b, sizeof(b), "gpsf\t0\t%d", satUsedCount());
+  else snprintf(b, sizeof(b), "gpsf\t1\t%.7f\t%.7f\t%.1f\t%.2f\t%.1f\t%.2f\t%d\t%lu",
+    gps.location.lat(), gps.location.lng(),
+    gps.altitude.isValid() ? gps.altitude.meters() : -9999.0,
+    gps.speed.isValid() ? gps.speed.kmph() : -1.0,
+    gps.course.isValid() ? gps.course.deg() : -1.0,
+    gps.hdop.isValid() ? gps.hdop.hdop() : 99.0,
+    satUsedCount(), (unsigned long)gps.location.age());
+  appEvt(String(b));
 }
 
 // posizione per l'app (scheda GPS), una riga TAB:
@@ -4593,6 +4615,11 @@ void appCtlPoll(){
   static uint32_t lastGps = 0;
   if (bleConnected && gpsStreamUntil && (int32_t)(gpsStreamUntil - millis()) > 0 && millis() - lastGps > 1000){
     lastGps = millis(); appGpsPush();
+  }
+  static uint32_t lastFeed = 0;
+  if (bleConnected && gpsFeedUntil && (int32_t)(gpsFeedUntil - millis()) > 0 && millis() - lastFeed >= 950){
+    bool fix = gps.location.isValid() && gps.location.age() < 1500;
+    if (fix || millis() - lastFeed > 5000){ lastFeed = millis(); appFeedPush(fix); }
   }
 }
 

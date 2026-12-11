@@ -36,7 +36,13 @@ import kotlinx.serialization.json.Json
  * I permessi Bluetooth li chiede MainActivity prima di chiamare scan/connect.
  */
 @SuppressLint("MissingPermission")
-class NessoBle(private val ctx: Context) {
+class NessoBle private constructor(private val ctx: Context) {
+
+    companion object {
+        @Volatile private var inst: NessoBle? = null
+        /** Uno solo per processo: il GPS al telefono (servizio) lo usa anche senza la schermata aperta. */
+        fun get(ctx: Context): NessoBle = inst ?: synchronized(this) { inst ?: NessoBle(ctx.applicationContext).also { inst = it } }
+    }
 
     enum class Conn { IDLE, SCANNING, CONNECTING, READY, DISCONNECTED }
 
