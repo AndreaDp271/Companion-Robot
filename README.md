@@ -100,6 +100,7 @@ Il sorgente dell'app è nella cartella [`android/`](android/) (Kotlin + Compose)
 - Il Nesso manda la posizione via BLE una volta al secondo (comando `gpsfeed`, riga `gpsf`). L'app lo rinnova ogni 10 s: se l'app si chiude o il collegamento cade, il Nesso smette da solo dopo 30 s.
 - L'app passa la posizione ad Android come **posizione fittizia** sui provider gps e fused. Va scelta una volta: Opzioni sviluppatore → *Seleziona app per posizione fittizia* → Nesso N1.
 - Una notifica fissa mostra coordinate, precisione e satelliti e ha il pulsante **Ferma**. Senza dati da 10 s (o senza fix) la posizione fittizia si spegne; spegnendo l'interruttore torna il GPS del telefono.
+- App 1.4.1, scheda GPS > **Confronto con il telefono** (con "GPS al telefono" spento): tabella Telefono / Nesso (fix, satelliti, precisione, altitudine, velocità), distanza tra i due punti con media e massima, e nuvola dei punti del Nesso attorno al telefono.
 
 ## Uso
 

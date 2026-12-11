@@ -178,6 +178,7 @@ internal fun GpsTab(vm: MainViewModel, withLocation: (() -> Unit) -> Unit) {
     }
 
     PhoneFeedSection()
+    GpsCompareSection(info)
 
     if (info != null && info.module) GpsDiagSection(vm, info)
 
