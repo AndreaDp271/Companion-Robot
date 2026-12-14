@@ -1,6 +1,8 @@
-# Release dell'app Android "Nesso N1": parte con un tag app-vX.Y.Z (es. app-v1.4.1)
-# oppure a mano da Actions -> "Release app Android" -> Run workflow.
-# Firma: secrets NESSO_KEYSTORE_B64 (keystore in base64) e NESSO_KEYSTORE_PASSWORD.
+# Release "Nesso N1": APK dell'app Android + firmware del Nesso.
+# Parte con un tag app-vX.Y.Z (es. app-v1.4.1) oppure a mano da Actions -> Run workflow.
+# APK: compilato qui e firmato con i secrets NESSO_KEYSTORE_B64 / NESSO_KEYSTORE_PASSWORD.
+# Firmware: i binari gia' in firmware/nesso_n1/build (qui non si compila: servono le
+# credenziali di secrets.h, che non sono su GitHub).
 name: Release app Android
 
 on:
@@ -44,12 +46,38 @@ jobs:
           ./gradlew assembleRelease --console=plain
           VER=$(grep -oP 'versionName = "\K[^"]+' app/build.gradle.kts)
           echo "VER=$VER" >> "$GITHUB_ENV"
-          cp app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/NessoN1-$VER.apk"
+          mkdir -p "$RUNNER_TEMP/out"
+          cp app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/out/NessoN1-$VER.apk"
+
+      - name: Firmware del Nesso
+        working-directory: firmware/nesso_n1/build
+        run: |
+          FW=$(grep -oP '"nesso":\s*"\K[^"]+' "$GITHUB_WORKSPACE/version.json")
+          echo "FW=$FW" >> "$GITHUB_ENV"
+          O="$RUNNER_TEMP/out"
+          cp NessoN1_Suite.ino.bin            "$O/nesso-fw-$FW.bin"
+          cp NessoN1_Suite.ino.bootloader.bin "$O/nesso-fw-$FW-bootloader.bin"
+          cp NessoN1_Suite.ino.partitions.bin "$O/nesso-fw-$FW-partitions.bin"
+          cp comuni.bin                       "$O/nesso-comuni.bin"
+          cat > "$RUNNER_TEMP/notes.md" <<NOTE
+          **App Android** ${VER}: \`NessoN1-${VER}.apk\` (installa sopra la versione precedente).
+
+          **Firmware Nesso N1** ${FW}:
+          - aggiornamento (mantiene le impostazioni):
+            \`esptool --chip esp32c6 --port COMx write-flash 0x10000 nesso-fw-${FW}.bin\`
+          - installazione completa su un Nesso nuovo:
+            \`esptool --chip esp32c6 --port COMx write-flash 0x0 nesso-fw-${FW}-bootloader.bin 0x8000 nesso-fw-${FW}-partitions.bin 0x10000 nesso-fw-${FW}.bin 0x610000 nesso-comuni.bin\`
+          - \`nesso-comuni.bin\`: confini dei comuni per la vista GPS > COMUNE senza internet (\`write-flash 0x610000 nesso-comuni.bin\`).
+
+          In alternativa il Desktop Companion aggiorna il firmware da solo.
+          NOTE
+          sed -i 's/^          //' "$RUNNER_TEMP/notes.md"
 
       - name: Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('app-v{0}', env.VER) }}
-          name: App Nesso N1 ${{ env.VER }}
-          files: ${{ runner.temp }}/NessoN1-${{ env.VER }}.apk
+          name: Nesso N1 - app ${{ env.VER }}, firmware ${{ env.FW }}
+          body_path: ${{ runner.temp }}/notes.md
+          files: ${{ runner.temp }}/out/*
           generate_release_notes: true
