@@ -17,8 +17,21 @@ android {
         versionName = "1.4.1"
     }
 
+    // firma della release: keystore e password solo da variabili d'ambiente
+    // (in GitHub Actions dai secrets). Senza, la release usa la chiave di debug locale.
+    val ks = System.getenv("NESSO_KEYSTORE")
+    signingConfigs {
+        if (ks != null) create("release") {
+            storeFile = file(ks)
+            storePassword = System.getenv("NESSO_KEYSTORE_PASSWORD")
+            keyAlias = System.getenv("NESSO_KEY_ALIAS") ?: "nesson1"
+            keyPassword = System.getenv("NESSO_KEYSTORE_PASSWORD")
+        }
+    }
+
     buildTypes {
         release {
+            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")

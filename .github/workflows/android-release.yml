@@ -1,0 +1,55 @@
+# Release dell'app Android "Nesso N1": parte con un tag app-vX.Y.Z (es. app-v1.4.1)
+# oppure a mano da Actions -> "Release app Android" -> Run workflow.
+# Firma: secrets NESSO_KEYSTORE_B64 (keystore in base64) e NESSO_KEYSTORE_PASSWORD.
+name: Release app Android
+
+on:
+  push:
+    tags: ["app-v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: android
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Keystore dai secrets
+        env:
+          KS_B64: ${{ secrets.NESSO_KEYSTORE_B64 }}
+        run: |
+          if [ -z "$KS_B64" ]; then echo "::error::manca il secret NESSO_KEYSTORE_B64"; exit 1; fi
+          echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          echo "NESSO_KEYSTORE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+
+      - name: Build APK
+        env:
+          NESSO_KEYSTORE_PASSWORD: ${{ secrets.NESSO_KEYSTORE_PASSWORD }}
+          NESSO_KEY_ALIAS: nesson1
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --console=plain
+          VER=$(grep -oP 'versionName = "\K[^"]+' app/build.gradle.kts)
+          echo "VER=$VER" >> "$GITHUB_ENV"
+          cp app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/NessoN1-$VER.apk"
+
+      - name: Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('app-v{0}', env.VER) }}
+          name: App Nesso N1 ${{ env.VER }}
+          files: ${{ runner.temp }}/NessoN1-${{ env.VER }}.apk
+          generate_release_notes: true
