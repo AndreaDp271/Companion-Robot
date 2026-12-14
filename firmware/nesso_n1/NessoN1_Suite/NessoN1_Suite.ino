@@ -68,7 +68,7 @@
 #define OWM_API_KEY ""
 #endif
 #define TZ_INFO    "CET-1CEST,M3.5.0,M10.5.0/3"   // ora legale Italia
-#define FW_VERSION "1.9.0"   // riportata all'app Android "Nesso N1" (servizio BLE di controllo)
+#define FW_VERSION "1.9.1"   // riportata all'app Android "Nesso N1" (servizio BLE di controllo)
 
 #include <M5Unified.h>
 #include <WiFi.h>
@@ -855,11 +855,40 @@ void gpsReset(int mode){
   gpsAidAt = millis() + 1500;
   strlcpy(casicLast, "nessuna risposta", sizeof(casicLast));   // la risposta vecchia non vale per il nuovo AID
 }
+// Velocita' della seriale: a 9600 baud passano ~960 byte/s, ma con GPS+GLONASS+BeiDou
+// e il fix le frasi GSV/GSA superano quel limite -> il modulo le accoda e i dati
+// (velocita' compresa) arrivano con secondi di ritardo. Porto il modulo a 115200
+// ($PCAS01,5, non salvato: a ogni accensione riparte a 9600). Se a 115200 non arriva
+// niente di valido torno a 9600 (modulo che non capisce il comando).
+#define GPS_BAUD_HI 115200
+uint32_t gpsBaud = GPS_BAUD, gpsBaudAt = 0, gpsBaudPass = 0;
+int      gpsHiTries = 0;
+void gpsHiBaud(){
+  if (gpsHiTries >= 3) return;
+  gpsHiTries++;
+  gpsSerial.updateBaudRate(GPS_BAUD);   // se il modulo e' gia' a 115200 (ESP riavviato da solo) questo e' rumore innocuo
+  uint8_t cs = 0; for (const char* q = "PCAS01,5"; *q; q++) cs ^= (uint8_t)*q;
+  gpsSerial.printf("$PCAS01,5*%02X\r\n", cs);
+  gpsSerial.flush(); delay(20);
+  gpsSerial.updateBaudRate(GPS_BAUD_HI);
+  gpsBaud = GPS_BAUD_HI; gpsBaudAt = millis(); gpsBaudPass = gps.passedChecksum();
+}
+void gpsBaudCheck(){   // dal loop: niente frasi valide per 3 s -> provo l'altra velocita'
+  if (!gpsReady) return;
+  if (gps.passedChecksum() != gpsBaudPass){ gpsBaudPass = gps.passedChecksum(); gpsBaudAt = millis();
+    if (gpsBaud == GPS_BAUD_HI) gpsHiTries = 0;               // 115200 funziona
+    else if (gpsHiTries < 3) gpsHiBaud();   // a 9600 funziona: riprovo a salire (es. dopo un reset di fabbrica)
+    return; }
+  if (millis() - gpsBaudAt < 3000) return;
+  gpsBaud = gpsBaud == GPS_BAUD_HI ? GPS_BAUD : GPS_BAUD_HI;
+  gpsSerial.updateBaudRate(gpsBaud); gpsBaudAt = millis();
+}
 void gpsInit(){
   if (gpsReady) return;
   gpsSerial.setRxBufferSize(2048);   // ~2 s di NMEA: se il loop si ferma un attimo non perdo le frasi del fix
   gpsSerial.begin(GPS_BAUD, SERIAL_8N1, GPS_RX_PIN, GPS_TX_PIN);
   gpsReady = true; gpsT0 = millis();
+  gpsHiBaud();
   gpsLastLoad(); delay(50); gpsAid();   // aiuto al modulo per il primo fix
   gpsPcas("PCAS04,7");                  // GPS+BeiDou+GLONASS (non salvato nel modulo: lo rimando a ogni avvio)
   gpsPcas("PCAS06,0"); gpsPcas("PCAS06,1");   // chiedo versione firmware e modello: rispondono con $GPTXT SW=/IC=
@@ -881,6 +910,7 @@ void handleGpsRx(){
     if (gps.encode(c) && gps.location.isUpdated()){ if (!gpsTtff) gpsTtff = max(1UL, millis() - gpsT0); tripUpdate(); }
     gpsLastChar = millis(); gpsCharCount++;
   }
+  gpsBaudCheck();
 }
 bool gpsModuleConnected(){ return gpsReady && gpsCharCount>0 && (millis()-gpsLastChar < 3000); }
 int  gpsFixType(){   // 1=nessun fix, 2=2D, 3=3D (0 = sconosciuto/non ancora ricevuto)
@@ -3918,6 +3948,10 @@ void gpsDiag(){
   int cnt[5] = {0,0,0,0,0}; for (int i = 0; i < gSatN; i++) cnt[gSats[i].sys]++;
   Serial.printf("MOD sw=%s ic=%s sat GPS=%d GLO=%d GAL=%d BDS=%d SBAS/altri=%d pdop=%.1f vdop=%.1f fix=%s\n", gpsSw[0] ? gpsSw : "?", gpsIc[0] ? gpsIc : "?",
     cnt[0], cnt[1], cnt[2], cnt[3], cnt[4], gpsPdop(), gpsVdop(), gpsQualName(gpsQual()));
+  static uint32_t dC = 0, dT = 0;
+  uint32_t bps = dT ? (uint32_t)((gpsCharCount - dC) * 1000ULL / max(1UL, millis() - dT)) : 0;
+  dC = gpsCharCount; dT = millis();
+  Serial.printf("UART baud=%lu byte/s=%lu (max ~%lu) tentativi115k=%d\n", (unsigned long)gpsBaud, (unsigned long)bps, (unsigned long)(gpsBaud / 10), gpsHiTries);
   Serial.printf("LOOP count=%lu max=%lums (%lus fa) heap=%u up=%lus\n", (unsigned long)loopCount, (unsigned long)loopMaxMs,
     (unsigned long)((millis() - loopMaxAt) / 1000), (unsigned)ESP.getFreeHeap(), (unsigned long)(millis() / 1000));
   loopMaxMs = 0;
