@@ -102,6 +102,13 @@ Il sorgente dell'app è nella cartella [`android/`](android/) (Kotlin + Compose)
 - Una notifica fissa mostra coordinate, precisione e satelliti e ha il pulsante **Ferma**. Senza dati da 10 s (o senza fix) la posizione fittizia si spegne; spegnendo l'interruttore torna il GPS del telefono.
 - App 1.4.1, scheda GPS > **Confronto con il telefono** (con "GPS al telefono" spento): tabella Telefono / Nesso (fix, satelliti, precisione, altitudine, velocità), distanza tra i due punti con media e massima, e nuvola dei punti del Nesso attorno al telefono.
 
+### Nesso N1: traccia GPX (1.10.0)
+
+- **GPS > REGISTRA** (KEY2 fino a 7/7): **REGISTRA** avvia la traccia, **FERMA** la chiude. Registra anche a schermo spento e sulle altre pagine: un punto ogni 5 m, o ogni 30 s da fermo.
+- App 1.5.0, scheda GPS > **Traccia GPX** > **Crea GPX**: scarica la traccia via BLE e salva il file `.gpx` dove vuoi.
+- Il Nesso tiene **una sola traccia** (fino a 65.535 punti, circa 18 ore in movimento), che resta anche se si spegne. Una nuova registrazione cancella la vecchia, dopo un secondo tocco di conferma.
+- **CANCELLA** (sul Nesso, a registrazione ferma) o **Cancella traccia** (app) eliminano i punti salvati: due tocchi.
+
 ## Uso
 
 Compare un'icona vicino all'orologio (se non la vedi, guarda nella freccia `^` delle icone nascoste). Col tasto destro trovi:

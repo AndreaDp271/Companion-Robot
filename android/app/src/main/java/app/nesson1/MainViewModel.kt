@@ -2,6 +2,7 @@ package app.nesson1
 
 import android.app.Application
 import android.content.Context
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Job
@@ -10,12 +11,14 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.Locale
 import android.location.Geocoder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
     val ble = NessoBle.get(app)
@@ -55,6 +58,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val gmod = _gmod.asStateFlow()
     private var gpsJob: Job? = null
 
+    // Traccia GPX registrata dal Nesso
+    private val _track = MutableStateFlow<TrackInfo?>(null)
+    val track = _track.asStateFlow()
+    private val trackPoints = mutableListOf<TrackPoint>()
+    private val _trackGot = MutableStateFlow<Int?>(null)   // punti scaricati; null = nessuno scarico in corso
+    val trackGot = _trackGot.asStateFlow()
+    private val _gpx = MutableStateFlow<String?>(null)     // file pronto, da salvare
+    val gpx = _gpx.asStateFlow()
+    private var trackJob: Job? = null
+
     // LoRa / Meshtastic (scheda LoRa)
     private val _loraStat = MutableStateFlow<LoraStat?>(null)
     val loraStat = _loraStat.asStateFlow()
@@ -74,7 +87,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             ble.conn.collect { c ->
                 if (c == NessoBle.Conn.READY) onReady()
-                else { companionJob?.cancel(); gpsJob?.cancel(); loraJob?.cancel(); _scanning.value = false; _busy.value = null }
+                else { companionJob?.cancel(); gpsJob?.cancel(); loraJob?.cancel(); trackJob?.cancel(); _track.value = null; _scanning.value = false; _busy.value = null }
             }
         }
     }
@@ -113,6 +126,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             "gsat" -> _gsats.value = GSat.parseList(f.getOrNull(1))
             "gsat+" -> _gsats.value = _gsats.value + GSat.parseList(f.getOrNull(1))   // blocchi successivi (firmware 1.8.2)
             "gmod" -> GpsMod.parse(f)?.let { _gmod.value = it }
+            "trkinfo" -> _track.value = TrackInfo.parse(f)
+            "trk" -> if (_trackGot.value != null && f.getOrNull(1)?.toIntOrNull() == trackPoints.size) {
+                Track.parsePoints(f.getOrElse(2) { "" })?.let { trackPoints += it; _trackGot.value = trackPoints.size }
+            }
             "place?" -> {   // il Nesso (GPS > COMUNE) chiede in che comune si trova
                 val la = f.getOrNull(1)?.toDoubleOrNull(); val lo = f.getOrNull(2)?.toDoubleOrNull()
                 if (la != null && lo != null) answerPlace(la, lo)
@@ -138,6 +155,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 "rot" -> say("Rotazione salvata")
                 "wpt" -> say("Punto di ritorno salvato sul Nesso")
                 "wptclear" -> say("Punto di ritorno cancellato")
+                "trkclear" -> { say("Traccia cancellata dal Nesso"); gpsRefresh() }
                 "trip0" -> say("Viaggio azzerato")
                 "lchan" -> say("Canale salvato sul Nesso")
                 "lname" -> say("Nome mandato alla mesh")
@@ -255,6 +273,42 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun waypointClear() = ble.send("wptclear")
     fun tripReset() = ble.send("trip0")
     fun gpsTime() = ble.send("gpstime")
+
+    /** Scarica la traccia a gruppi di 64 punti; se si perde una notifica richiede da dove manca. */
+    fun trackDownload() {
+        val n = _track.value?.points ?: return
+        if (n == 0 || trackJob?.isActive == true) return
+        trackJob = viewModelScope.launch {
+            try {
+                trackPoints.clear(); _trackGot.value = 0
+                var fails = 0
+                while (trackPoints.size < n) {
+                    val from = trackPoints.size
+                    ble.send("trkget", from.toString())
+                    withTimeoutOrNull(2500) { _trackGot.first { (it ?: 0) >= minOf(n, from + 64) } }
+                    if (trackPoints.size > from) fails = 0
+                    else if (++fails == 4) { say("Traccia non scaricata: avvicina il telefono al Nesso e riprova"); return@launch }
+                }
+                val pts = trackPoints.toList()
+                _gpx.value = withContext(Dispatchers.Default) { Track.gpx(pts) }
+            } finally { _trackGot.value = null }
+        }
+    }
+
+    fun trackClear() = ble.send("trkclear")
+
+    /** uri null = salvataggio annullato. */
+    fun saveGpx(uri: Uri?) {
+        val text = _gpx.value ?: return
+        _gpx.value = null
+        if (uri == null) return
+        viewModelScope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                runCatching { getApplication<Application>().contentResolver.openOutputStream(uri, "wt")!!.use { it.write(text.toByteArray()) } }.isSuccess
+            }
+            say(if (ok) "GPX salvato" else "GPX non salvato: errore di scrittura")
+        }
+    }
 
     /** Punto di ritorno = dove si trova il telefono adesso. */
     fun waypointFromPhone() {

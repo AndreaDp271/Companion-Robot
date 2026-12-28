@@ -331,7 +331,12 @@ private fun DeviceTab(vm: MainViewModel, s: NessoStatus?) {
             if (abs(drift) > 120) Warn else MaterialTheme.colorScheme.onSurface,
         )
         InfoRow("Wi-Fi salvato", s.ssid.ifEmpty { "nessuno" })
-        InfoRow("Firmware", s.fw)
+        var taps by remember { mutableIntStateOf(0) }
+        Box(Modifier.clickable(interactionSource = null, indication = null) { taps++ }) { InfoRow("Firmware", s.fw) }
+        if (taps >= 7) Column(Modifier.fillMaxWidth()) {
+            listOf(0xFF5BCEFA, 0xFFF5A9B8, 0xFFFFFFFF, 0xFFF5A9B8, 0xFF5BCEFA).forEach { Box(Modifier.fillMaxWidth().height(8.dp).background(Color(it))) }
+            Text("I diritti trans sono diritti umani", Modifier.padding(top = 8.dp), fontWeight = FontWeight.Medium)
+        }
     }
 
     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {

@@ -84,9 +84,12 @@ import app.nesson1.NessoBle
 import app.nesson1.MainViewModel
 import app.nesson1.Proto
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.net.HttpURLConnection
 import java.net.URL
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.cos
@@ -177,6 +180,7 @@ internal fun GpsTab(vm: MainViewModel, withLocation: (() -> Unit) -> Unit) {
         }
     }
 
+    TrackSection(vm)
     PhoneFeedSection()
     GpsCompareSection(info)
 
@@ -185,6 +189,40 @@ internal fun GpsTab(vm: MainViewModel, withLocation: (() -> Unit) -> Unit) {
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         OutlinedButton(onClick = { vm.gpsTime() }, enabled = info?.hasFix == true) { Text("Ora dal GPS") }
         OutlinedButton(onClick = { vm.goPage(Proto.PAGE_GPS) }) { Text("Mostra la pagina GPS") }
+    }
+}
+
+// ---------------- traccia GPX (sul Nesso: GPS > REGISTRA) ----------------
+
+@Composable
+private fun TrackSection(vm: MainViewModel) {
+    val t = vm.track.collectAsState().value ?: return   // firmware prima della 1.10.0
+    val got by vm.trackGot.collectAsState()
+    val gpx by vm.gpx.collectAsState()
+    val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/gpx+xml")) { vm.saveGpx(it) }
+    LaunchedEffect(gpx != null) {
+        if (gpx != null) save.launch("nesso-" + SimpleDateFormat("yyyy-MM-dd-HHmm", Locale.US).format(Date(t.start * 1000)) + ".gpx")
+    }
+    Section("Traccia GPX", "Si registra sul Nesso: GPS, vista REGISTRA") {
+        if (t.points == 0) Text(if (t.recording) "In registrazione, aspetto il fix." else "Nessuna traccia salvata.", color = Muted)
+        else {
+            val s = t.end - t.start
+            InfoRow("Inizio", SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.ITALY).format(Date(t.start * 1000)))
+            InfoRow("Durata", "%d:%02d:%02d".format(s / 3600, s / 60 % 60, s % 60))
+            InfoRow("Punti", "${t.points}")
+            if (t.recording) Text("In registrazione: fermala sul Nesso per creare il GPX.", color = Warn)
+            var confirm by remember { mutableStateOf(false) }
+            LaunchedEffect(confirm) { if (confirm) { delay(3000); confirm = false } }
+            val ready = !t.recording && got == null
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilledTonalButton(onClick = { vm.trackDownload() }, enabled = ready) {
+                    Text(got?.let { "Scarico… ${it * 100 / t.points}%" } ?: "Crea GPX")
+                }
+                TextButton(onClick = { if (confirm) vm.trackClear(); confirm = !confirm }, enabled = ready) {
+                    Text(if (confirm) "Tocca ancora per cancellare" else "Cancella traccia", color = if (ready) Bad else Muted)
+                }
+            }
+        }
     }
 }
 

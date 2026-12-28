@@ -27,7 +27,7 @@
  *    8) GIOCO   : BIGLIA (inclinazione), SERPENTE (tocco), RIFLESSI (tocco). KEY2 = gioco, record salvati
  *    9) MOUSE   : mouse/tastiera BLE HID. Tocco sul titolo = vista: AIR MOUSE (sensibilita', destro, blocca),
  *                 TOUCHPAD (rotellina a destra), PRESENTAZIONE (frecce, F5, Esc, nero). KEY2 = click / avanti
- *   10) GPS     : Quectel L80-M39 su UART (header 8 pin in alto). KEY2 = vista (stato/cielo/posizione/viaggio/torna al punto), tocco = ora dal GPS, 2 tocchi = azzera viaggio / salva punto
+ *   10) GPS     : Quectel L80-M39 su UART (header 8 pin in alto). KEY2 = vista (stato/cielo/posizione/comune/viaggio/torna al punto/registra GPX), tocco = ora dal GPS, 2 tocchi = azzera viaggio / salva punto
  *   11) METEO   : Open-Meteo (senza chiave) via WiFi con la posizione del GPS o del telefono, oppure
  *                 mandato dall'app. KEY2 = vista (ORA, PROSSIME ORE, PROSSIMI GIORNI), tocco = aggiorna
  *   12) SETUP   : KEY2 = vista: ORA (H/M, NTP), BATTERIA (grafico 4 h, autonomia), SCHERMO E SUONO
@@ -68,7 +68,7 @@
 #define OWM_API_KEY ""
 #endif
 #define TZ_INFO    "CET-1CEST,M3.5.0,M10.5.0/3"   // ora legale Italia
-#define FW_VERSION "1.9.1"   // riportata all'app Android "Nesso N1" (servizio BLE di controllo)
+#define FW_VERSION "1.10.0"   // riportata all'app Android "Nesso N1" (servizio BLE di controllo)
 
 #include <M5Unified.h>
 #include <WiFi.h>
@@ -627,12 +627,12 @@ TinyGPSCustom ggaQualP(gps, "GPGGA", 6),  ggaQualN(gps, "GNGGA", 6);   // qualit
 bool     gpsReady = false;
 uint32_t gpsLastChar = 0;    // millis() dell'ultimo byte ricevuto -> "modulo collegato?"
 uint32_t gpsCharCount = 0;
-enum { GV_STAT, GV_SKY, GV_POS, GV_PLACE, GV_TRIP, GV_HOME };   // viste della pagina GPS (KEY2)
+enum { GV_STAT, GV_SKY, GV_POS, GV_PLACE, GV_TRIP, GV_HOME, GV_REC };   // viste della pagina GPS (KEY2)
 int      gpsView = GV_STAT;
-const int GPS_VIEWS = 6;
+const int GPS_VIEWS = 7;
 uint32_t gpsStreamUntil = 0;   // fino a quando mandare la posizione all'app (comando "gps")
 uint32_t gpsFeedUntil = 0;     // GPS del telefono via BLE (comando "gpsfeed", solo dall'app): l'app lo rinnova ogni 10 s
-const char* GPS_VIEW_NAME[] = { "STATO", "CIELO", "POSIZIONE", "COMUNE", "VIAGGIO", "TORNA AL PUNTO" };
+const char* GPS_VIEW_NAME[] = { "STATO", "CIELO", "POSIZIONE", "COMUNE", "VIAGGIO", "TORNA AL PUNTO", "REGISTRA" };
 
 // ---- satelliti in vista (frasi GSV) e usati nel fix (frasi GSA) ----
 // TinyGPS++ non da' l'elenco dei satelliti: leggo io le righe NMEA mentre passano
@@ -907,7 +907,7 @@ void handleGpsRx(){
     char c = gpsSerial.read();
     casicSniff((uint8_t)c);
     nmeaFeed(c);
-    if (gps.encode(c) && gps.location.isUpdated()){ if (!gpsTtff) gpsTtff = max(1UL, millis() - gpsT0); tripUpdate(); }
+    if (gps.encode(c) && gps.location.isUpdated()){ if (!gpsTtff) gpsTtff = max(1UL, millis() - gpsT0); tripUpdate(); trkUpdate(); }
     gpsLastChar = millis(); gpsCharCount++;
   }
   gpsBaudCheck();
@@ -931,9 +931,7 @@ float gpsVdop(){ if (gsaVdopN.isValid()) return atof(gsaVdopN.value()); if (gsaV
 // scambio temporaneamente il fuso a UTC puro, converto, e ripristino TZ_INFO
 // (altrimenti mktime() interpreterebbe l'orario UTC come se fosse gia' locale).
 const char* gpsSyncState = "";
-bool gpsTimeSync(){
-  if (!(gps.date.isValid() && gps.time.isValid())) { gpsSyncState = "nessun dato GPS valido"; return false; }
-  if (gps.date.age() > 2000 || gps.time.age() > 2000) { gpsSyncState = "dato GPS non aggiornato"; return false; }
+time_t gpsEpoch(){
   struct tm utcTm = {};
   utcTm.tm_year = gps.date.year() - 1900;
   utcTm.tm_mon  = gps.date.month() - 1;
@@ -945,11 +943,79 @@ bool gpsTimeSync(){
   setenv("TZ", "UTC0", 1); tzset();
   time_t utcEpoch = mktime(&utcTm);
   setenv("TZ", TZ_INFO, 1); tzset();
+  return utcEpoch;
+}
+bool gpsTimeSync(){
+  if (!(gps.date.isValid() && gps.time.isValid())) { gpsSyncState = "nessun dato GPS valido"; return false; }
+  if (gps.date.age() > 2000 || gps.time.age() > 2000) { gpsSyncState = "dato GPS non aggiornato"; return false; }
+  time_t utcEpoch = gpsEpoch();
   if (utcEpoch <= 0) { gpsSyncState = "errore conversione"; return false; }
   struct timeval tv; tv.tv_sec = utcEpoch; tv.tv_usec = 0;
   settimeofday(&tv, nullptr);
   gpsSyncState = "ora sincronizzata!";
   return true;
+}
+
+// ---- traccia GPX (GPS > REGISTRA) ----
+// I punti stanno nella partizione "ffat", 2 MB dopo l'inizio: prima c'e' la mappa dei comuni
+// (~1,2 MB), che non va toccata. Scritti uno alla volta: se la batteria finisce la traccia resta.
+// Posto 0 = intestazione, poi un TrkPt per posto. L'app la scarica via BLE e ne fa un file .gpx.
+struct TrkPt { uint32_t t; int32_t lat, lon; int16_t alt; uint16_t zero; };   // t = epoch UTC; 1e-7 gradi; metri
+static_assert(sizeof(TrkPt) == 16, "TrkPt deve dividere il settore da 4096");
+const uint32_t TRK_OFF = 0x200000, TRK_SEC = 4096 / sizeof(TrkPt);
+const uint32_t TRK_MAX = 0x100000 / sizeof(TrkPt) - 1;   // shortcut: una sola traccia da 65535 punti (~18 h in movimento), piu' tracce se serve
+const uint32_t TRK_MAGIC = 0x314B5254;                   // "TRK1"
+const esp_partition_t* trkPart = nullptr;
+bool     trkOn = false;
+uint32_t trkN = 0, trkT0 = 0, trkT1 = 0;   // punti salvati, ora del primo e dell'ultimo
+double   trkLat = 0, trkLon = 0;
+
+uint32_t trkTime(uint32_t slot){
+  uint32_t t = 0xFFFFFFFF;
+  esp_partition_read(trkPart, TRK_OFF + slot * sizeof(TrkPt), &t, sizeof(t));
+  return t;
+}
+void trkLoad(){   // all'avvio: ritrova la traccia gia' salvata
+  trkPart = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "ffat");
+  if (!trkPart || trkTime(0) != TRK_MAGIC) return;
+  uint32_t s = 0;   // primo posto libero: prima a settori interi, poi uno per uno
+  while (s <= TRK_MAX && trkTime(s + TRK_SEC - 1) != 0xFFFFFFFF) s += TRK_SEC;
+  while (s <= TRK_MAX && trkTime(s) != 0xFFFFFFFF) s++;
+  trkN = s - 1;
+  if (trkN){ trkT0 = trkTime(1); trkT1 = trkTime(trkN); }
+}
+bool trkClear(){   // senza intestazione la traccia non esiste piu': basta il primo settore
+  if (!trkPart || esp_partition_erase_range(trkPart, TRK_OFF, 4096) != ESP_OK) return false;
+  trkN = trkT0 = trkT1 = 0;
+  return true;
+}
+bool trkStart(){   // cancella la traccia di prima
+  TrkPt h = { TRK_MAGIC, 0, 0, 0, 0 };
+  trkOn = trkClear() && esp_partition_write(trkPart, TRK_OFF, &h, sizeof(h)) == ESP_OK;
+  return trkOn;
+}
+void trkUpdate(){   // a ogni posizione nuova: un punto ogni 5 m, o ogni 30 s da fermo
+  if (!trkOn || !gps.location.isValid() || gps.location.age() > 2500) return;
+  if (gps.hdop.isValid() && gps.hdop.hdop() > 5.0) return;
+  if (!gps.date.isValid() || !gps.time.isValid() || gps.date.year() < 2024) return;
+  uint32_t t = gpsEpoch();
+  double la = gps.location.lat(), lo = gps.location.lng();
+  if (trkN){
+    if (t <= trkT1) return;   // stesso secondo, o mezzanotte con la data ancora vecchia
+    if (t - trkT1 < 30 && TinyGPSPlus::distanceBetween(trkLat, trkLon, la, lo) < 5) return;
+  }
+  uint32_t slot = trkN + 1;
+  TrkPt p = { t, (int32_t)lround(la * 1e7), (int32_t)lround(lo * 1e7),
+              (int16_t)(gps.altitude.isValid() ? constrain(gps.altitude.meters(), -1000.0, 30000.0) : 0), 0 };
+  // ultimo posto del settore: cancello PRIMA il successivo, cosi' dopo un riavvio la fine si trova sempre
+  bool ok = true;
+  if (slot % TRK_SEC == TRK_SEC - 1 && slot < TRK_MAX)
+    ok = esp_partition_erase_range(trkPart, TRK_OFF + (slot + 1) * sizeof(TrkPt), 4096) == ESP_OK;
+  ok = ok && esp_partition_write(trkPart, TRK_OFF + slot * sizeof(TrkPt), &p, sizeof(p)) == ESP_OK;
+  if (!ok){ trkOn = false; gpsSyncState = "errore di memoria"; M5.Speaker.tone(600, 400); return; }
+  if (!trkN) trkT0 = t;
+  trkN = slot; trkT1 = t; trkLat = la; trkLon = lo;
+  if (trkN >= TRK_MAX){ trkOn = false; gpsSyncState = "memoria piena"; M5.Speaker.tone(600, 400); }
 }
 
 // ---- METEO (OpenWeatherMap, richiede WIFI + un fix GPS) ----
@@ -3445,7 +3511,7 @@ void renderMouse(){
   canvas.setTextDatum(top_left);
   canvas.pushSprite(0, 0);
 }
-// ---- pagina GPS: 5 viste (KEY2), vedi GV_* ----
+// ---- pagina GPS: 7 viste (KEY2), vedi GV_* ----
 uint32_t gpsArmAt = 0;   // doppio tocco: primo tocco "arma", il secondo entro 2 s conferma
 
 uint16_t snrColor(int snr){
@@ -3678,6 +3744,36 @@ void renderGpsHome(int y0){
   snprintf(b, sizeof(b), "direzione %s %.0f", TinyGPSPlus::cardinal(brg), brg);
   canvas.drawString(b, W/2, cy + R + 38);
   canvas.drawString(moving ? "rispetto a dove vai" : "fermo: N verso nord", W/2, cy + R + 50);
+}
+
+// ---- vista REGISTRA: traccia GPX ----
+TBtn trkBtn = { 12, 138, W-24, 34, "", 0 };
+const TBtn trkDelBtn = { 12, 182, W-24, 22, "CANCELLA", TFT_ORANGE };
+void renderGpsRec(int y0){
+  canvas.setTextDatum(middle_center);
+  if (trkOn && millis() / 500 % 2) canvas.fillCircle(W/2, y0 + 14, 8, TFT_RED);
+  else canvas.drawCircle(W/2, y0 + 14, 8, trkOn ? TFT_RED : COL_LINE);
+  uint32_t s = trkT1 - trkT0;
+  char b[24]; snprintf(b, sizeof(b), "%lu:%02lu:%02lu", (unsigned long)(s/3600), (unsigned long)(s/60%60), (unsigned long)(s%60));
+  canvas.setTextFont(&fonts::Font4); canvas.setTextColor(trkN ? TFT_WHITE : COL_LINE, COL_BG);
+  canvas.drawString(b, W/2, y0 + 44);
+  canvas.setTextFont(&fonts::Font0);
+  snprintf(b, sizeof(b), "%lu", (unsigned long)trkN); gpsRow(y0 + 66, "Punti", b);
+  bool fix = gps.location.isValid() && gps.location.age() < 2500;
+  gpsRow(y0 + 80, "GPS", fix ? "fix" : "in attesa", fix ? TFT_GREEN : TFT_ORANGE);
+  trkBtn.lbl = trkOn ? "FERMA" : "REGISTRA"; trkBtn.col = trkOn ? TFT_RED : TFT_GREEN;
+  drawBtn(trkBtn);
+  if (trkN && !trkOn) drawBtn(trkDelBtn);
+}
+void trkTap(int x, int y){
+  static bool armDel = false;   // quale dei due pulsanti aspetta la conferma
+  bool del = trkN && !trkOn && hit(trkDelBtn, x, y);
+  if (!del && !hit(trkBtn, x, y)) return;
+  if (trkOn){ trkOn = false; gpsSyncState = trkN ? "traccia salvata" : "nessun punto"; M5.Speaker.tone(1800, 80); return; }
+  if (trkN && !(gpsArmAt && armDel == del && millis() - gpsArmAt < 2000)){ gpsArmAt = millis(); armDel = del; gpsSyncState = "tocca ancora: cancella"; return; }
+  gpsArmAt = 0;
+  if (del){ gpsSyncState = trkClear() ? "traccia cancellata" : "errore di memoria"; M5.Speaker.tone(1800, 80); return; }
+  if (trkStart()){ gpsSyncState = ""; M5.Speaker.tone(2600, 60); } else gpsSyncState = "errore di memoria";
 }
 
 // ---- vista COMUNE: in che comune sono ----
@@ -3971,6 +4067,7 @@ void renderGps(){
     case GV_PLACE: renderGpsPlace(y0); break;
     case GV_TRIP: renderGpsTrip(y0); break;
     case GV_HOME: renderGpsHome(y0); break;
+    case GV_REC:  renderGpsRec(y0);  break;
   }
   canvas.setTextFont(&fonts::Font0); canvas.setTextDatum(middle_center);
   if (gpsArmAt && millis() - gpsArmAt > 2000){ gpsArmAt = 0; gpsSyncState = ""; }
@@ -3981,6 +4078,7 @@ void renderGps(){
   const char* hint = gpsView == GV_TRIP ? "2 tocchi: azzera" :
                      gpsView == GV_HOME ? (wptOk ? "2 tocchi: nuovo punto" : "2 tocchi: salva punto") :
                      gpsView == GV_SKY  ? "KEY2: vista dopo" :
+                     gpsView == GV_REC  ? (trkN && !trkOn ? "GPX: dall'app" : "") :
                      gpsView == GV_PLACE ? "tocco: aggiorna ora" :
                      gpsView == GV_STAT ? "2 tocchi: riavvia GPS" : "tocco: ora dal GPS";
   canvas.setTextColor(COL_MUTED, COL_BG);
@@ -3989,7 +4087,8 @@ void renderGps(){
   canvas.pushSprite(0,0);
 }
 
-void gpsTap(){
+void gpsTap(int x, int y){
+  if (gpsView == GV_REC){ trkTap(x, y); return; }
   if (gpsView == GV_PLACE){ if (!plBusy && !plAskAt){ plForce = true; plState = gps.location.isValid() ? "aggiorno..." : "serve il fix GPS"; } return; }
   if (gpsView == GV_TRIP || gpsView == GV_HOME || gpsView == GV_STAT){
     if (gpsArmAt && millis() - gpsArmAt < 2000){
@@ -4226,7 +4325,7 @@ void handleTap(int x,int y){
   if(page==PG_IR){ irTap(x,y); render(); return; }
   if(page==PG_CRONO){ cronoTap(x,y); render(); return; }
   if(page==PG_MOUSE){ mouseTap(x,y); render(); return; }
-  if(page==PG_GPS){ gpsTap(); render(); return; }
+  if(page==PG_GPS){ gpsTap(x,y); render(); return; }
   if(page==PG_WEATHER){ wxTriedAt=millis(); weatherFetch(); render(); return; }   // tocco = aggiorna ora
   if(page==PG_SETUP){ setupTap(x,y); render(); return; }
 }
@@ -4482,6 +4581,8 @@ void appCmd(String line){
   }
   else if (c == "wptclear"){ wptSet(false, 0, 0); appEvt("ok\twptclear"); }
   else if (c == "trip0"){ tripReset(); appEvt("ok\ttrip0"); }
+  else if (c == "trkget" && n >= 2) appTrkSend(f[1].toInt());
+  else if (c == "trkclear") appEvt(trkOn ? "err\ttrkclear\tprima ferma la registrazione" : trkClear() ? "ok\ttrkclear" : "err\ttrkclear\terrore di memoria");
   else if (c == "gpstime"){
     bool ok = gpsTimeSync();
     appEvt(String("gpstime\t") + (ok ? "ok" : "fail") + "\t" + gpsSyncState);
@@ -4504,6 +4605,19 @@ void appFeedPush(bool fix){
     gps.hdop.isValid() ? gps.hdop.hdop() : 99.0,
     satUsedCount(), (unsigned long)gps.location.age());
   appEvt(String(b));
+}
+
+// traccia per l'app: 64 punti da "from" in poi, 8 per riga: trk indice hex (t lat lon alt, little endian, 14 byte l'uno).
+// L'app chiede il gruppo dopo quando ha ricevuto questo, e richiede da dove manca se si perde una notifica.
+void appTrkSend(uint32_t from){
+  for (int r = 0; r < 8 && from < trkN; r++){
+    TrkPt p[8]; int k = min((uint32_t)8, trkN - from);
+    if (esp_partition_read(trkPart, TRK_OFF + (from + 1) * sizeof(TrkPt), p, k * sizeof(TrkPt)) != ESP_OK){ appEvt("err\ttrkget\tlettura della traccia non riuscita"); return; }
+    char b[240]; int l = snprintf(b, sizeof(b), "trk\t%lu\t", (unsigned long)from);
+    for (int i = 0; i < k; i++) for (int j = 0; j < 14; j++) l += snprintf(b + l, sizeof(b) - l, "%02x", ((uint8_t*)&p[i])[j]);
+    appEvt(String(b));
+    from += k;
+  }
 }
 
 // posizione per l'app (scheda GPS), una riga TAB:
@@ -4531,6 +4645,9 @@ void appGpsPush(){
   char m[120];
   float pd = gpsPdop(), vd = gpsVdop();
   snprintf(m, sizeof(m), "gmod\t%s\t%s\t%.1f\t%.1f\t%s", gpsSw[0] ? gpsSw : "-", gpsIc[0] ? gpsIc : "-", pd, vd, gpsQualName(gpsQual()));   // campo 5: tipo di fix (app 1.3.3)
+  appEvt(String(m));
+  // trkinfo registra punti inizio fine (epoch): traccia GPX salvata
+  snprintf(m, sizeof(m), "trkinfo\t%d\t%lu\t%lu\t%lu", trkOn ? 1 : 0, (unsigned long)trkN, (unsigned long)trkT0, (unsigned long)trkT1);
   appEvt(String(m));
   // gsat sys,prn,elev,snr,usato,azimut;... ordinati per SNR, a blocchi di 12 per stare in una notifica BLE (MTU 247):
   // il primo blocco e' "gsat" (le app 1.3.1 leggono solo questo e i primi 5 campi), i successivi "gsat+"
@@ -4671,6 +4788,7 @@ void setup(){
   meshLoadCfg(); meshIdentity();           // Meshtastic: preset, canali, node id e nome
   rotLoad();                               // verso dell'accelerometro per la rotazione automatica
   wptLoad();                               // punto di ritorno della pagina GPS
+  trkLoad();                               // traccia GPX salvata
   irLoadBrand(); irNumInit();              // telecomando: marca della TV salvata
   torchLoad();                             // torcia: modo, colore ed effetto salvati
   gameLoad();                              // record dei giochi
